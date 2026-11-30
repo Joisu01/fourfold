@@ -63,7 +63,11 @@ Fourfold uses the narrow `drive.file` permission, so it can only see the one fil
 
 Sync merges task by task, so edits on your phone and laptop combine rather than overwrite each other. Google sign-ins last about an hour. When yours expires, the sync button says **Tap to reconnect Drive**, and one tap fixes it.
 
-## 4. Outlook feed (automatic, no IT access needed)
+## 4. Into your own Outlook calendar with Power Automate (no IT needed)
+
+Fourfold saves your planned focus blocks to **Google Drive › Fourfold calendar › fourfold-calendar.json**. A Power Automate flow, set up once, watches that folder. Whenever the file changes, the flow removes its previous blocks from your main Outlook calendar and adds the new ones: free, private and coloured with the categories *Fourfold Red*, *Fourfold Blue*, *Fourfold Green* and *Fourfold Grey*. Turn it on in the Calendar card with **Turn on**; Google Drive sync must be connected first. Step-by-step flow instructions are in the chat where this app was built.
+
+## 4b. Alternative: Outlook feed (separate calendars) (automatic, no IT access needed)
 
 Fourfold keeps **four private calendar links** up to date, one per colour, in a *secret* GitHub gist. A secret gist is unlisted: only people with the link can open it. You subscribe to the links once in Outlook, and Outlook refreshes them by itself. The events are **free**, **private**, and visible only to you.
 

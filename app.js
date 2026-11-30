@@ -88,6 +88,7 @@ function normalise(d) {
     meetings: Array.isArray(d.meetings) ? d.meetings : [],
     outlookBlocks: Array.isArray(d.outlookBlocks) ? d.outlookBlocks : [],
     feedBlocks: Array.isArray(d.feedBlocks) ? d.feedBlocks : [],
+    paBlocks: Array.isArray(d.paBlocks) ? d.paBlocks : [],
     settings: Object.assign(b.settings, d.settings || {})
   };
 }
@@ -95,10 +96,10 @@ function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'n
 function writeJSON(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch (e) { return false; } }
 
 let S = normalise(readJSON(DATA_KEY));
-let L = Object.assign({ ghToken: '', ghGistId: null, ghOwner: '', feedHash: '', feedGeneric: false, feedState: '', feedMsg: '', feedLast: 0, msClientId: '', msTenant: '', msConnected: false, outlookState: '', outlookMsg: '', outlookLast: 0, apiKey: '', model: DEFAULT_MODEL, gClientId: '', gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, lastSync: 0, syncState: 'off', syncMsg: '' }, readJSON(LOCAL_KEY) || {});
+let L = Object.assign({ paOn: false, paFolderId: null, paFileId: null, paHash: '', paState: '', paMsg: '', paLast: 0, ghToken: '', ghGistId: null, ghOwner: '', feedHash: '', feedGeneric: false, feedState: '', feedMsg: '', feedLast: 0, msClientId: '', msTenant: '', msConnected: false, outlookState: '', outlookMsg: '', outlookLast: 0, apiKey: '', model: DEFAULT_MODEL, gClientId: '', gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, lastSync: 0, syncState: 'off', syncMsg: '' }, readJSON(LOCAL_KEY) || {});
 const saveLocal = () => writeJSON(LOCAL_KEY, L);
 function persist() { writeJSON(DATA_KEY, S); }
-function commit() { persist(); scheduleSync(); if (typeof scheduleOutlook === 'function') { scheduleOutlook(); scheduleFeed(); } render(); }
+function commit() { persist(); scheduleSync(); if (typeof scheduleOutlook === 'function') { scheduleOutlook(); scheduleFeed(); schedulePA(); } render(); }
 
 /* transient UI state */
 const ui = { mode: 'single', draftTier: 'auto', draftQ: 'auto', filter: 'all', deletingId: null, toast: null, calRange: 'today', calNote: '', calNoteBad: false, editingId: null, showLink: false, claudeBusy: false };
@@ -782,7 +783,8 @@ function renderCalendar() {
       </div>
       ${ui.showLink ? `<div class="row"><input type="url" id="calLink" placeholder="webcal://… or https://….ics" aria-label="Published calendar link" style="flex:1 1 220px;width:auto"><button type="button" class="btn small primary" data-act="cal-link-go">Read</button></div>` : ''}
     </div>
-    ${feedCardHTML()}
+    ${paCardHTML()}
+    ${L.ghToken ? feedCardHTML() : ''}
     ${st === 'stale' ? `<div class="alert-box" role="alert"><strong>Your calendar is out of date${imported ? ' (last read ' + imported + ')' : ''}.</strong>Smart blocks are paused. Fourfold won’t switch back to hybrid on its own. Refresh the calendar file, or disconnect to use hybrid.</div>` : `
     <div class="seg full" role="group" aria-label="Range">
       <button type="button" data-act="cal-range" data-v="today" aria-pressed="${ui.calRange === 'today'}">Today</button>
@@ -1095,6 +1097,87 @@ function feedCardHTML() {
     <div class="row"><button type="button" class="btn small" data-act="feed-publish">Publish now</button><button type="button" class="btn small ghost" data-act="open-settings">Feed settings</button></div></div>${st}`;
 }
 
+/* ---------- Outlook via Power Automate (planned-blocks file in Google Drive) ---------- */
+/* Fourfold writes "Fourfold calendar/fourfold-calendar.json" to Drive. A Power Automate flow the user sets up
+   once watches that folder, removes its previous blocks and recreates them in the main Outlook calendar. */
+const PA_FOLDER = 'Fourfold calendar', PA_FILE = 'fourfold-calendar.json', PA_MARK = 'FOURFOLD-BLOCK';
+const paStamp = (ms) => new Date(ms).toISOString().slice(0, 19);
+let paBusy = false, paAgain = false, paTimer = null;
+function schedulePA(delay = 20000) { if (!L.paOn) return; clearTimeout(paTimer); paTimer = setTimeout(paPublish, delay); }
+async function driveFindName(name, mime, parent) {
+  let q = `name='${name}' and trashed=false`;
+  if (mime) q += ` and mimeType='${mime}'`;
+  if (parent) q += ` and '${parent}' in parents`;
+  const r = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&spaces=drive`);
+  const j = await r.json();
+  return j.files && j.files.length ? j.files[0].id : null;
+}
+async function paEnsureFile() {
+  if (!L.paFolderId) {
+    L.paFolderId = await driveFindName(PA_FOLDER, 'application/vnd.google-apps.folder');
+    if (!L.paFolderId) {
+      const r = await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: PA_FOLDER, mimeType: 'application/vnd.google-apps.folder' }) });
+      L.paFolderId = (await r.json()).id;
+    }
+    saveLocal();
+  }
+  if (!L.paFileId) L.paFileId = await driveFindName(PA_FILE, null, L.paFolderId);
+  return L.paFileId;
+}
+async function paPublish(force) {
+  if (!L.paOn) return;
+  if (!L.gConnected || !driveToken()) { L.paState = 'drive'; saveLocal(); renderCalendar(); return; }
+  if (paBusy) { paAgain = true; return; }
+  paBusy = true; L.paState = 'syncing'; renderCalendar();
+  try {
+    const tnow = now();
+    const meetings = calStatus() === 'connected' ? S.meetings : [];
+    const plan = planStable(S.paBlocks || [], meetings, tnow);
+    const blocks = Array.from(plan.keep.values()).map((b) => ({ taskId: b.taskId, s: b.s, e: b.e }))
+      .concat(plan.creates.map((c) => ({ taskId: c.task.id, s: c.s, e: c.e }))).sort((a, b) => a.s - b.s);
+    const out = blocks.map((b) => {
+      const t = getTask(b.taskId); const T = TIERS[t.tier];
+      return {
+        subject: L.feedGeneric ? `Focus block (${T.name})` : `[${T.name}] ${t.title}`,
+        start: paStamp(b.s), end: paStamp(b.e), category: 'Fourfold ' + T.name,
+        body: `Focus block planned by Fourfold (${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}). ${PA_MARK}`
+      };
+    });
+    const content = JSON.stringify({ note: 'Written by Fourfold for your Power Automate flow. Times are UTC.', blocks: out }, null, 1);
+    let id = await paEnsureFile();
+    if (!id) {
+      const b = 'ff' + Date.now();
+      const body = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: PA_FILE, mimeType: 'application/json', parents: [L.paFolderId] })}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${content}\r\n--${b}--`;
+      const r = await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body });
+      L.paFileId = (await r.json()).id; L.paHash = content;
+    } else if (force || content !== L.paHash) {
+      try { await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: content }); }
+      catch (e) { if (e.status === 404) { L.paFileId = null; L.paFolderId = null; saveLocal(); throw new Error('The Fourfold calendar file was removed from Drive. Tap “Update now” to recreate it.'); } throw e; }
+      L.paHash = content;
+    }
+    S.paBlocks = blocks; persist(); scheduleSync();
+    L.paState = 'ok'; L.paLast = now(); L.paMsg = `${out.length} upcoming ${out.length === 1 ? 'block' : 'blocks'} in the file.`; saveLocal();
+  } catch (e) {
+    L.paState = e.message === 'signin' ? 'drive' : 'error'; L.paMsg = e.message; saveLocal();
+  } finally {
+    paBusy = false; renderCalendar();
+    if (paAgain) { paAgain = false; schedulePA(3000); }
+  }
+}
+function paCardHTML() {
+  if (!L.paOn) {
+    return `<div class="mode-box"><div class="top-line"><strong>Into your own Outlook calendar</strong><span class="muted small">Via Power Automate · no IT needed</span></div>
+      <p>Fourfold saves your planned focus blocks to a “${PA_FOLDER}” folder in your Google Drive. A Power Automate flow (set up once) puts them in your main calendar: free, private and coloured.</p>
+      <div class="row"><button type="button" class="btn small primary" data-act="pa-on">Turn on</button></div></div>`;
+  }
+  const st = L.paState === 'drive' ? `<p class="note-bad">Connect Google Drive (top button) so Fourfold can save the file.</p>` :
+    L.paState === 'error' ? `<p class="note-bad">${esc(L.paMsg)}</p>` :
+    `<p class="note-ok">${L.paState === 'syncing' ? 'Saving…' : 'File updated ' + (L.paLast ? ago(L.paLast) : '') + '. ' + esc(L.paMsg || '')} Your flow copies changes into Outlook within a few minutes.</p>`;
+  return `<div class="mode-box"><div class="top-line"><strong>Into your Outlook calendar · on</strong><span class="muted small">${S.meetings.length && calStatus() === 'connected' ? 'Fitted around your meetings' : 'Import your calendar to fit around meetings'}</span></div>
+    <p>Each Do now and Plan task gets a free, private focus block over the next 5 workdays, saved to Google Drive › ${PA_FOLDER} › ${PA_FILE}.</p>
+    <div class="row"><button type="button" class="btn small" data-act="pa-publish">Update now</button><button type="button" class="btn small ghost" data-act="pa-off">Turn off</button></div></div>${st}`;
+}
+
 /* ---------- Google Drive sync ---------- */
 const driveToken = () => (L.gToken && L.gTokenExp > now() + 60e3 ? L.gToken : null);
 function loadGsi() {
@@ -1166,6 +1249,7 @@ function mergeData(a, b) {
   out.meetings = newer.meetings;
   out.outlookBlocks = newer.outlookBlocks;
   out.feedBlocks = (a.feedBlocks || []).length >= (b.feedBlocks || []).length ? a.feedBlocks : b.feedBlocks;
+  out.paBlocks = (a.paBlocks || []).length >= (b.paBlocks || []).length ? a.paBlocks : b.paBlocks;
   return out;
 }
 function prune(d) {
@@ -1391,6 +1475,13 @@ document.addEventListener('click', async (ev) => {
       break;
     }
     case 'ms-sync': await outlookSync(); break;
+    case 'pa-on':
+      if (!L.gConnected) { showToast('Connect Google Drive first (Settings), then turn this on.'); openSettings(); break; }
+      L.paOn = true; saveLocal(); await paPublish(true);
+      if (L.paState === 'ok') showToast('Saved to Google Drive › ' + PA_FOLDER + '. Now set up the flow in Power Automate.');
+      break;
+    case 'pa-publish': await paPublish(true); break;
+    case 'pa-off': L.paOn = false; L.paState = ''; saveLocal(); renderCalendar(); showToast('Stopped updating the file. Your flow will leave existing blocks as they are.'); break;
     case 'feed-setup': openSettings(); setTimeout(() => { const i = $('#settingsForm').ghToken; i.scrollIntoView({ block: 'center' }); i.focus(); }, 50); break;
     case 'feed-publish': {
       if ($('#settingsDlg').open) { const f = $('#settingsForm'); L.ghToken = f.ghToken.value.trim(); L.feedGeneric = f.feedGeneric.checked; saveLocal(); }
@@ -1494,6 +1585,8 @@ msHandleRedirect().then((handled) => { if (L.msConnected) outlookSync(); else if
 setInterval(() => { if (document.visibilityState === 'visible' && L.msConnected && !msNeedsSignIn()) outlookSync(); }, 15 * 60e3);
 setInterval(() => { if (document.visibilityState === 'visible' && L.ghToken) feedPublish(); }, 15 * 60e3);
 if (L.ghToken) scheduleFeed(3000);
+if (L.paOn) schedulePA(4000);
+setInterval(() => { if (document.visibilityState === 'visible' && L.paOn) paPublish(); }, 15 * 60e3);
 setInterval(tick, 10 * 60e3);
 setInterval(() => { if (document.visibilityState === 'visible' && L.gConnected && driveToken()) syncNow(); }, 90e3);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tick(); if (L.gConnected && driveToken()) syncNow(); if (L.msConnected && !msNeedsSignIn()) scheduleOutlook(2000); } });
