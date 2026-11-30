@@ -565,7 +565,7 @@ function buildICS(events) {
       const t = e.task;
       lines.push('BEGIN:VEVENT', `UID:fourfold-${t.id}@fourfold.app`, 'SEQUENCE:' + seq, 'DTSTAMP:' + dtstamp,
         'DTSTART:' + stamp(e.d, e.s), 'DTEND:' + stamp(e.d, e.e),
-        'SUMMARY:' + icsEsc(`[${TIERS[t.tier].name}] ${t.title}`),
+        'SUMMARY:' + icsEsc(t.title),
         'DESCRIPTION:' + icsEsc(`Fourfold focus block · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || TIERS[t.tier].short}`),
         'CATEGORIES:' + icsEsc(MS_CATS[t.tier].name), 'CLASS:PRIVATE', 'TRANSP:TRANSPARENT', 'X-MICROSOFT-CDO-BUSYSTATUS:FREE', 'END:VEVENT');
     }
@@ -910,7 +910,7 @@ function fitDay(day, tasks, busy) {
 }
 const minToDate = (day, min) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, min);
 const graphTime = (d) => ({ dateTime: d.toISOString().slice(0, 19), timeZone: 'UTC' });
-const blockSubject = (t) => `[${TIERS[t.tier].name}] ${t.title}`;
+const blockSubject = (t) => t.title;
 /* Plans focus blocks for the next 5 workdays. Blocks that already exist stay put unless their task is
    done/removed/unplanned or a meeting now overlaps them; new blocks go into the free gaps. */
 function planStable(existing, meetings, tnow) {
@@ -1028,7 +1028,7 @@ function buildFeedICS(tier, blocks) {
   blocks.forEach((b) => {
     const t = getTask(b.taskId);
     if (!t || t.tier !== tier) return;
-    const title = L.feedGeneric ? `Focus block (${T.name})` : t.title;
+    const title = L.feedGeneric ? 'Focus block' : t.title;
     lines.push('BEGIN:VEVENT', `UID:fourfold-${t.id}@fourfold.app`, 'DTSTAMP:' + stampNow, 'DTSTART:' + utcStamp(b.s), 'DTEND:' + utcStamp(b.e),
       'SUMMARY:' + icsEsc(title), 'DESCRIPTION:' + icsEsc(`Fourfold · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}`),
       'CLASS:PRIVATE', 'TRANSP:TRANSPARENT', 'X-MICROSOFT-CDO-BUSYSTATUS:FREE', 'END:VEVENT');
@@ -1138,7 +1138,7 @@ async function paPublish(force) {
     const out = blocks.map((b) => {
       const t = getTask(b.taskId); const T = TIERS[t.tier];
       return {
-        subject: L.feedGeneric ? `Focus block (${T.name})` : `[${T.name}] ${t.title}`,
+        subject: L.feedGeneric ? 'Focus block' : t.title,
         start: paStamp(b.s), end: paStamp(b.e), category: 'Fourfold ' + T.name,
         body: `Focus block planned by Fourfold (${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}). ${PA_MARK}`
       };
