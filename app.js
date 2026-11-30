@@ -772,6 +772,8 @@ function loadGsi() {
 }
 async function driveSignIn() {
   if (!L.gClientId) throw new Error('Add your Google OAuth Client ID first.');
+  if (/^GOCSPX-/i.test(L.gClientId)) throw new Error('That is the Client secret. Paste the Client ID instead (it ends in .apps.googleusercontent.com).');
+  if (!/^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/i.test(L.gClientId)) throw new Error('That Client ID looks incomplete. It should look like 123456789012-abc123….apps.googleusercontent.com. Copy it again from Google.');
   await loadGsi();
   await new Promise((res, rej) => {
     const client = google.accounts.oauth2.initTokenClient({
@@ -949,7 +951,7 @@ function openSettings() {
 }
 function saveSettings() {
   const f = $('#settingsForm');
-  L.gClientId = f.gClientId.value.trim(); L.apiKey = f.apiKey.value.trim(); L.model = f.model.value.trim() || DEFAULT_MODEL; saveLocal();
+  L.gClientId = f.gClientId.value.replace(/\s+/g, ''); L.apiKey = f.apiKey.value.trim(); L.model = f.model.value.trim() || DEFAULT_MODEL; saveLocal();
   const st = S.settings;
   const next = { workStart: f.workStart.value || '08:30', workEnd: f.workEnd.value || '17:30', blockMin: Math.min(180, Math.max(15, +f.blockMin.value || 45)), hybridStart: f.hybridStart.value || '08:00' };
   if (Object.keys(next).some((k) => String(st[k]) !== String(next[k]))) { Object.assign(st, next, { updatedAt: now() }); }
@@ -1027,7 +1029,7 @@ document.addEventListener('click', async (ev) => {
     case 'settings-cancel': $('#settingsDlg').close(); break;
     case 'sync-chip': if (L.gConnected && !driveToken()) { try { await driveSignIn(); await syncNow(); } catch (e) { showToast(e.message); } } else if (L.gConnected) { syncNow(); } else openSettings(); break;
     case 'drive-connect': {
-      const f = $('#settingsForm'); L.gClientId = f.gClientId.value.trim(); saveLocal();
+      const f = $('#settingsForm'); L.gClientId = f.gClientId.value.replace(/\s+/g, ''); saveLocal();
       try { await driveSignIn(); await syncNow(); } catch (e) { L.syncMsg = e.message; showToast(e.message); }
       updateDriveStatus(); renderSyncChip(); break;
     }
