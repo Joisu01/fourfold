@@ -1,0 +1,1101 @@
+/* Fourfold: colour-coded four-quadrant to-do list.
+   Plain JavaScript, no build step. Everything runs locally; Google Drive sync and
+   Claude sorting are optional and only used when switched on in Settings. */
+'use strict';
+
+/* ---------- constants ---------- */
+const TIERS = {
+  red:   { name: 'Red',   short: 'Exec & ROI', dot: '#D1293D', tint: '#FDECEE', ink: '#A3192B' },
+  blue:  { name: 'Blue',  short: 'Team',       dot: '#2D6BE0', tint: '#EAF1FD', ink: '#1F4FA8' },
+  green: { name: 'Green', short: 'You',        dot: '#1F9D6B', tint: '#E7F6EF', ink: '#15704C' },
+  gray:  { name: 'Grey',  short: 'Admin',      dot: '#8A909A', tint: '#F0F1F3', ink: '#4B5059' }
+};
+const TIER_KEYS = ['red', 'blue', 'green', 'gray'];
+const QUADS = [
+  { id: 'do',       n: 1, name: 'Do now',   sub: 'Urgent · high impact' },
+  { id: 'plan',     n: 2, name: 'Plan',     sub: 'Not urgent · high impact' },
+  { id: 'delegate', n: 3, name: 'Delegate', sub: 'Urgent · lower impact' },
+  { id: 'later',    n: 4, name: 'Later',    sub: 'Not urgent · lower impact' }
+];
+const REASONS = [
+  { id: 'didnt',       label: 'Didn’t get to it',    tip: 'You plan more than fits. Keep Do now to 3 or 4 tasks.' },
+  { id: 'someone',     label: 'Someone else did it', tip: 'Others often pick these up. Delegate them when you capture them.' },
+  { id: 'unimportant', label: 'Wasn’t important',    tip: 'Question these when you capture them, or park them straight in Later.' },
+  { id: 'duplicate',   label: 'Duplicate',           tip: 'Check the Inbox before adding.' },
+  { id: 'vague',       label: 'Too vague',           tip: 'Start each task with a verb and an outcome.' }
+];
+const LEARN_AT = 3;              // same reason this many times for a colour = pattern learned
+const INBOX_AUTOSORT_H = 24;
+const RED_STALE_DAYS = 3;
+const CAL_STALE_DAYS = 8;
+const DATA_KEY = 'fourfold.data.v1';
+const LOCAL_KEY = 'fourfold.local.v1';
+const DRIVE_FILE = 'fourfold-data.json';
+const DEFAULT_MODEL = 'claude-haiku-5-5';
+const DAY = 864e5;
+
+/* ---------- helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const now = () => Date.now();
+const pad = (n) => String(n).padStart(2, '0');
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const DAYS_LONG = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const today0 = () => { const n = new Date(); return new Date(n.getFullYear(), n.getMonth(), n.getDate()); };
+const addDays = (d, n) => { const x = new Date(d.getTime()); x.setDate(x.getDate() + n); return x; };
+const toISO = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const fromISO = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const fmtDate = (d) => DAYS[d.getDay()] + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()];
+const hm = (min) => pad(Math.floor(min / 60)) + ':' + pad(min % 60);
+const hmToMin = (s, dflt) => { const m = /^(\d{1,2}):(\d{2})/.exec(s || ''); return m ? (+m[1]) * 60 + (+m[2]) : dflt; };
+const dayDiff = (iso) => Math.round((fromISO(iso) - today0()) / DAY);
+const rank = (t) => (t.tier === 'red' ? 0 : t.suggestRed ? 1 : { blue: 2, green: 3, gray: 4 }[t.tier]);
+
+function dueLabel(iso) {
+  if (!iso) return '';
+  const diff = dayDiff(iso);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Tomorrow';
+  if (diff < 0) return 'Overdue · ' + fmtDate(fromISO(iso));
+  if (diff < 7) return DAYS[fromISO(iso).getDay()];
+  return fmtDate(fromISO(iso));
+}
+function ago(ms) {
+  const s = Math.round((now() - ms) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' d ago';
+}
+
+/* ---------- storage ---------- */
+function blank() {
+  return {
+    v: 1, tasks: [], inbox: [], log: [], meetings: [],
+    settings: { calMode: 'hybrid', calImportedAt: null, calSource: '', workStart: '08:30', workEnd: '17:30', blockMin: 45, hybridStart: '08:00', updatedAt: 0 }
+  };
+}
+function normalise(d) {
+  const b = blank();
+  if (!d || typeof d !== 'object') return b;
+  return {
+    v: 1,
+    tasks: Array.isArray(d.tasks) ? d.tasks : [],
+    inbox: Array.isArray(d.inbox) ? d.inbox : [],
+    log: Array.isArray(d.log) ? d.log : [],
+    meetings: Array.isArray(d.meetings) ? d.meetings : [],
+    settings: Object.assign(b.settings, d.settings || {})
+  };
+}
+function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
+function writeJSON(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch (e) { return false; } }
+
+let S = normalise(readJSON(DATA_KEY));
+let L = Object.assign({ apiKey: '', model: DEFAULT_MODEL, gClientId: '', gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, lastSync: 0, syncState: 'off', syncMsg: '' }, readJSON(LOCAL_KEY) || {});
+const saveLocal = () => writeJSON(LOCAL_KEY, L);
+function persist() { writeJSON(DATA_KEY, S); }
+function commit() { persist(); scheduleSync(); render(); }
+
+/* transient UI state */
+const ui = { mode: 'single', draftTier: 'auto', draftQ: 'auto', filter: 'all', deletingId: null, toast: null, calRange: 'today', calNote: '', calNoteBad: false, editingId: null, showLink: false, claudeBusy: false };
+
+/* ---------- task helpers ---------- */
+const live = (arr) => arr.filter((x) => !x.deleted);
+function visibleTasks() {
+  const t0 = today0().getTime();
+  return live(S.tasks).filter((t) => !t.done || (t.doneAt || 0) >= t0);
+}
+function getTask(id) { return S.tasks.find((t) => t.id === id); }
+function patchTask(id, patch, touch = true) {
+  const t = getTask(id);
+  if (!t) return;
+  Object.assign(t, patch, { updatedAt: now() });
+  if (touch) t.touchedAt = now();
+  commit();
+}
+
+/* ---------- parsing ---------- */
+function detect(text) {
+  const t = (text || '').toLowerCase();
+  if (!t.trim()) return null;
+  if (/@ceo\b|\bceo\b/.test(t)) return { tier: 'red', tag: 'CEO' };
+  if (/@board\b|\bboard\b/.test(t)) return { tier: 'red', tag: 'Board' };
+  if (/€|\$|£|\broi\b|\bclients?\b|\bcustomers?\b|\brevenue\b|\bpricing\b|\bmargin\b/.test(t)) return { tier: 'red', tag: 'ROI' };
+  if (/@team\b|@[a-z]+/.test(t)) return { tier: 'blue', tag: 'Team' };
+  if (/#me\b|\blearn|\bgym\b|\bcourse\b/.test(t)) return { tier: 'green', tag: 'You' };
+  return null;
+}
+function parseDue(text) {
+  const t = (text || '').toLowerCase();
+  const d0 = today0();
+  if (/\btoday\b|\btonight\b|\beod\b/.test(t)) return toISO(d0);
+  if (/\btomorrow\b|\btmrw\b/.test(t)) return toISO(addDays(d0, 1));
+  if (/\bnext week\b/.test(t)) { const delta = ((8 - d0.getDay()) % 7) || 7; return toISO(addDays(d0, delta)); }
+  const dm = /\b(\d{1,2})[\/.](\d{1,2})(?:[\/.](\d{2,4}))?\b/.exec(t);
+  if (dm) {
+    let y = dm[3] ? +dm[3] : d0.getFullYear(); if (y < 100) y += 2000;
+    let d = new Date(y, +dm[2] - 1, +dm[1]);
+    if (!dm[3] && d < d0) d = new Date(y + 1, +dm[2] - 1, +dm[1]);
+    if (!isNaN(d)) return toISO(d);
+  }
+  const wd = /\b(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|nesday|sday|urday)?\b/.exec(t);
+  if (wd) {
+    const idx = DAYS_LONG.findIndex((n) => n.startsWith(wd[1].slice(0, 3)));
+    const delta = (idx - d0.getDay() + 7) % 7;
+    return toISO(addDays(d0, delta));
+  }
+  return null;
+}
+function cleanTitle(raw) {
+  let t = raw
+    .replace(/[@#][\w-]+/g, '')
+    .replace(/\b(today|tonight|eod|tomorrow|tmrw|next week)\b/ig, '')
+    .replace(/\b(on |by )?(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(day|nesday|sday|urday)?\b/ig, '')
+    .replace(/\b(on |by )?\d{1,2}[\/.]\d{1,2}([\/.]\d{2,4})?\b/g, '')
+    .replace(/\s+/g, ' ').replace(/\s+([,.!?])/g, '$1').replace(/^[\s,.-]+|[\s,.-]+$/g, '');
+  if (!t) t = raw.trim();
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+function isUrgent(due) { return !!due && dayDiff(due) <= 1; }
+function autoQuadrant(tier, due) {
+  const urgent = isUrgent(due);
+  const high = tier === 'red' || tier === 'blue';
+  if (urgent && high) return 'do';
+  if (high || tier === 'green') return 'plan';
+  if (urgent) return 'delegate';
+  return 'later';
+}
+function infer(text, tierPick, qPick) {
+  const det = detect(text);
+  const due = parseDue(text);
+  let tier, tag, suggestRed = false, suggestTag = '';
+  if (tierPick && tierPick !== 'auto') {
+    tier = tierPick; tag = det && det.tier === tier ? det.tag : TIERS[tier].short;
+  } else if (det && det.tier === 'red') {
+    tier = /@(?!ceo\b|board\b)[a-z]+/i.test(text) ? 'blue' : 'gray';
+    tag = TIERS[tier].short; suggestRed = true; suggestTag = det.tag;
+  } else {
+    tier = det ? det.tier : 'gray'; tag = det ? det.tag : TIERS[tier].short;
+  }
+  const q = qPick && qPick !== 'auto' ? qPick : autoQuadrant(suggestRed ? 'red' : tier, due);
+  return { tier, tag, due, q, suggestRed, suggestTag };
+}
+function newTask(fields) {
+  const t = now();
+  return Object.assign({ id: uid(), title: '', tier: 'gray', tag: 'Admin', q: 'later', due: null, who: '', follow: null, done: false, doneAt: null, suggestRed: false, suggestTag: '', createdAt: t, updatedAt: t, touchedAt: t, deleted: false }, fields);
+}
+function taskFromText(raw, tierPick, qPick) {
+  const d = infer(raw, tierPick, qPick);
+  return newTask({ title: cleanTitle(raw), tier: d.tier, tag: d.tag, q: d.q, due: d.due, suggestRed: d.suggestRed, suggestTag: d.suggestTag });
+}
+function splitDump(text) {
+  const parts = (text || '').split(/\n|;|•/).map((x) => x.trim()).filter(Boolean);
+  let out = [];
+  parts.forEach((p) => p.split(/(?<=[.!?])\s+(?=[A-Z0-9@#"“'])/).forEach((x) => out.push(x)));
+  if (out.length === 1 && out[0].includes(',')) {
+    const bits = out[0].split(',').map((x) => x.trim()).filter(Boolean);
+    if (bits.length > 1 && bits.every((b) => b.split(/\s+/).length <= 7)) out = bits;
+  }
+  return out.map((x) => x.replace(/^([-*–]|\d+[.)])\s*/, '').replace(/[.!?]+$/, '').trim()).filter((x) => x.length > 1);
+}
+
+/* ---------- actions ---------- */
+function addFromDraft() {
+  const input = $('#draft');
+  const raw = input.value.trim();
+  if (!raw) { input.focus(); return; }
+  S.tasks.unshift(taskFromText(raw, ui.draftTier, ui.draftQ));
+  input.value = ''; ui.draftTier = 'auto'; ui.draftQ = 'auto';
+  commit(); renderAddCard(); input.focus();
+}
+function saveDump() {
+  const box = $('#dump');
+  const items = splitDump(box.value);
+  if (!items.length) { box.focus(); return; }
+  const t = now();
+  items.forEach((text) => S.inbox.push({ id: uid(), text, at: t, updatedAt: t, deleted: false }));
+  box.value = ''; updateDumpHint();
+  showToast(items.length + (items.length === 1 ? ' item' : ' items') + ' saved to your Inbox.');
+  commit();
+}
+function acceptInbox(id) {
+  const it = S.inbox.find((x) => x.id === id);
+  if (!it) return;
+  S.tasks.unshift(taskFromText(it.text));
+  it.deleted = true; it.updatedAt = now();
+}
+function autoSortInbox() {
+  const cutoff = now() - INBOX_AUTOSORT_H * 3600e3;
+  const old = live(S.inbox).filter((it) => it.at <= cutoff);
+  if (!old.length) return false;
+  old.forEach((it) => acceptInbox(it.id));
+  return true;
+}
+function learnedReason(tier) {
+  const counts = {};
+  live(S.log).filter((l) => l.tier === tier).forEach((l) => { counts[l.reason] = (counts[l.reason] || 0) + 1; });
+  let best = null;
+  Object.keys(counts).forEach((k) => { if (counts[k] >= LEARN_AT && (!best || counts[k] > counts[best])) best = k; });
+  return best;
+}
+function removeTask(id, reason, auto) {
+  const t = getTask(id);
+  if (!t) return;
+  t.deleted = true; t.updatedAt = now();
+  let logId = null;
+  if (reason) {
+    logId = uid();
+    S.log.push({ id: logId, tier: t.tier, q: t.q, reason, at: now(), updatedAt: now(), deleted: false });
+  }
+  ui.deletingId = null;
+  const label = reason ? REASONS.find((r) => r.id === reason).label : '';
+  const text = auto ? `Removed. Logged as “${label}”, a learned pattern, so no question.`
+    : reason ? `Removed. Logged as “${label}”.` : 'Removed.';
+  showToast(text, () => {
+    t.deleted = false; t.updatedAt = now();
+    if (logId) { const l = S.log.find((x) => x.id === logId); if (l) { l.deleted = true; l.updatedAt = now(); } }
+    commit();
+  });
+  commit();
+}
+function askDelete(id) {
+  const t = getTask(id);
+  if (!t) return;
+  const pattern = learnedReason(t.tier);
+  if (pattern) { removeTask(id, pattern, true); return; }
+  ui.deletingId = ui.deletingId === id ? null : id;
+  render();
+}
+
+/* ---------- toast ---------- */
+let toastTimer = null;
+function showToast(text, undoFn) {
+  ui.toast = { text, undo: undoFn || null };
+  const el = $('#toast');
+  el.innerHTML = `<span>${esc(text)}</span>` + (undoFn ? '<button type="button" data-act="undo">Undo</button>' : '');
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; ui.toast = null; }, undoFn ? 8000 : 4000);
+}
+
+/* ---------- rendering ---------- */
+function tagHTML(t) {
+  const c = TIERS[t.tier];
+  return `<span class="tag" style="background:${c.tint};color:${c.ink}"><span class="dot sm" style="background:${c.dot}"></span>${esc(t.tag || c.short)}</span>`;
+}
+function taskHTML(t) {
+  const c = TIERS[t.tier];
+  const meta = [tagHTML(t)];
+  if (t.suggestRed && !t.done) {
+    meta.push(`<span class="suggest">Red? ${esc(t.suggestTag)}<button type="button" class="yes" data-act="red-yes" data-id="${t.id}">Confirm</button><button type="button" class="no" data-act="red-no" data-id="${t.id}">No</button></span>`);
+  }
+  if (t.due) meta.push(`<span${dayDiff(t.due) < 0 && !t.done ? ' class="alert"' : ''}>${esc(dueLabel(t.due))}</span>`);
+  if (t.who) meta.push(`<span>Delegated to ${esc(t.who)}</span>`);
+  if (t.follow && !t.done && dayDiff(t.follow) < 0) meta.push('<span class="alert">Follow-up overdue</span>');
+  const staleDays = Math.floor((now() - (t.touchedAt || t.createdAt)) / DAY);
+  if (t.tier === 'red' && !t.done && staleDays >= RED_STALE_DAYS) {
+    meta.push(`<span class="alert">No update in ${staleDays} days <button type="button" class="link-btn" data-act="touch" data-id="${t.id}">Still on it</button></span>`);
+  }
+  const learned = learnedReason(t.tier);
+  let reasons = '';
+  if (ui.deletingId === t.id) {
+    reasons = `<div class="reasons"><strong>Why remove it? Fourfold asks until it learns your pattern for ${esc(c.name.toLowerCase())} tasks.</strong><div class="opts">` +
+      REASONS.map((r) => `<button type="button" data-act="reason" data-id="${t.id}" data-v="${r.id}">${esc(r.label)}</button>`).join('') +
+      `<button type="button" class="plain" data-act="reason" data-id="${t.id}" data-v="">Skip, just remove</button>` +
+      `<button type="button" class="plain muted" data-act="del-cancel">Keep it</button></div></div>`;
+  }
+  return `<div class="task${t.done ? ' done' : ''}${t.tier === 'red' && !t.done ? ' red-row' : ''}" draggable="true" data-drag="${t.id}">
+    <div class="task-main">
+      <input type="checkbox" data-act="toggle" data-id="${t.id}" ${t.done ? 'checked' : ''} aria-label="${t.done ? 'Reopen' : 'Complete'}: ${esc(t.title)}">
+      <div class="task-body">
+        <button type="button" class="task-title" data-act="edit" data-id="${t.id}">${esc(t.title)}</button>
+        <div class="task-meta">${meta.join('')}</div>
+      </div>
+      <button type="button" class="del-btn" data-act="delete" data-id="${t.id}" aria-label="Remove: ${esc(t.title)}" title="${learned ? 'One tap: pattern learned' : 'Asks why while still learning'}">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+      </button>
+    </div>${reasons}</div>`;
+}
+function renderQuadrants() {
+  const all = visibleTasks();
+  const shown = all.filter((t) => ui.filter === 'all' || t.tier === ui.filter);
+  const sorter = (a, b) => (Number(a.done) - Number(b.done)) || (rank(a) - rank(b)) || ((a.due || '9999') < (b.due || '9999') ? -1 : (a.due || '9999') > (b.due || '9999') ? 1 : 0);
+  let html = '';
+  if (!live(S.tasks).length && !live(S.inbox).length) {
+    html += `<div class="card welcome"><h2>Welcome to Fourfold</h2>
+      <p class="sub">Add a task above, or switch to Brain dump and paste rough notes. Where a task sits says when you’ll do it; its colour says who it’s for.</p>
+      <div class="row"><button type="button" class="btn small" data-act="examples">Load example tasks</button><button type="button" class="btn small" data-act="open-settings">Set up sync</button></div></div>`;
+  }
+  html += QUADS.map((q) => {
+    const list = shown.filter((t) => t.q === q.id).sort(sorter);
+    const open = list.filter((t) => !t.done).length;
+    return `<section class="quad" data-drop="${q.id}" aria-label="${q.name}">
+      <div class="quad-head"><span class="quad-num">${q.n}</span><div class="grow"><h2>${q.name}</h2><p>${q.sub}</p></div><span class="count">${open} open</span></div>
+      ${list.length ? list.map(taskHTML).join('') : `<p class="empty">${ui.filter === 'all' ? 'Nothing here.' : 'Nothing here for this colour.'}</p>`}
+    </section>`;
+  }).join('');
+  $('#quadGrid').innerHTML = html;
+}
+function renderColours() {
+  const open = live(S.tasks).filter((t) => !t.done);
+  const total = open.length || 1;
+  const red = open.filter((t) => t.tier === 'red');
+  const stale = red.filter((t) => (now() - (t.touchedAt || t.createdAt)) / DAY >= RED_STALE_DAYS).length;
+  const pending = open.filter((t) => t.suggestRed).length;
+  const rows = [{ id: 'all', name: 'All', full: 'All colours', dot: '#15171C', count: open.length, pct: 100 }]
+    .concat(TIER_KEYS.map((k) => { const n = open.filter((t) => t.tier === k).length; return { id: k, name: TIERS[k].name, full: TIERS[k].name + ' · ' + TIERS[k].short, dot: TIERS[k].dot, count: n, pct: Math.round(n / total * 100) }; }));
+  $('#colours').innerHTML = `<div class="colours-head"><h3>Colours</h3><p class="sub">${red.length} of ${open.length} open tasks are red${stale ? `, ${stale} need attention` : ''}. Tap a colour to filter.</p></div>
+    <div class="colour-list">${rows.map((r) => `<button type="button" class="filter-row" data-act="filter" data-v="${r.id}" aria-pressed="${ui.filter === r.id}" aria-label="Show ${esc(r.full)}">
+      <span class="line"><span class="name"><span class="dot" style="background:${r.dot}"></span><span class="full-name">${esc(r.full)}</span></span><span class="muted">${r.count}<span class="full-name"> open</span></span></span>
+      <span class="bar"><span style="width:${r.pct}%;background:${r.dot}"></span></span></button>`).join('')}</div>
+    ${pending ? `<p class="warn-text">${pending} ${pending === 1 ? 'task is' : 'tasks are'} suggested as red and waiting for you to confirm.</p>` : ''}`;
+}
+function renderInbox() {
+  const items = live(S.inbox);
+  const card = $('#inboxCard');
+  const navCount = $('#navInbox');
+  if (navCount) navCount.textContent = items.length ? ' · ' + items.length : '';
+  if (!items.length) { card.hidden = true; card.innerHTML = ''; return; }
+  card.hidden = false;
+  card.innerHTML = `<div class="row between"><div><h2>Inbox · ${items.length} to sort</h2>
+      <p class="sub">Anything left for ${INBOX_AUTOSORT_H} hours sorts itself using the suggestion. Suggestions use simple rules on this device, so no AI tokens.</p></div>
+      <div class="row"><button type="button" class="btn small primary" data-act="accept-all">Accept all now</button>
+      <button type="button" class="btn small" data-act="claude-sort" ${ui.claudeBusy ? 'disabled' : ''} title="${L.apiKey ? 'One request for the whole inbox' : 'Add an API key in Settings first'}">${ui.claudeBusy ? 'Sorting…' : 'Sort with Claude · 1 request'}</button></div></div>` +
+    items.map((it) => {
+      const g = infer(it.text);
+      const q = QUADS.find((x) => x.id === g.q).name;
+      const left = Math.max(1, Math.ceil((it.at + INBOX_AUTOSORT_H * 3600e3 - now()) / 3600e3));
+      const dot = g.suggestRed ? `<span class="dot sm dashed"></span>` : `<span class="dot sm" style="background:${TIERS[g.tier].dot}"></span>`;
+      return `<div class="inbox-item"><span class="txt">${esc(it.text)}</span>
+        <span class="meta">${dot}Suggests ${q} · ${g.suggestRed ? 'Red? (you confirm)' : TIERS[g.tier].name}${g.due ? ' · ' + esc(dueLabel(g.due)) : ''}</span>
+        <span class="meta">Auto-sorts in ${left}h</span>
+        <span class="row"><button type="button" class="btn small" data-act="inbox-accept" data-id="${it.id}">Accept</button>
+        <button type="button" class="btn small" data-act="inbox-edit" data-id="${it.id}">Edit</button>
+        <button type="button" class="btn small" data-act="inbox-discard" data-id="${it.id}" aria-label="Discard: ${esc(it.text)}">✕</button></span></div>`;
+    }).join('');
+}
+function renderWaiting() {
+  const list = live(S.tasks).filter((t) => !t.done && t.q === 'delegate');
+  const overdue = list.filter((t) => t.follow && dayDiff(t.follow) < 0).length;
+  const nextWeek = toISO(addDays(today0(), 7));
+  $('#waitCard').innerHTML = `<div><h3>Waiting on</h3>${overdue ? `<p class="sub" style="color:var(--red-ink);font-weight:600">${overdue} ${overdue === 1 ? 'follow-up is' : 'follow-ups are'} overdue.</p>` : '<p class="sub">Delegated tasks. A follow-up date is optional.</p>'}</div>` +
+    (list.length ? list.map((t) => {
+      const name = t.who || 'Not assigned';
+      let follow;
+      if (t.follow) {
+        const over = dayDiff(t.follow) < 0;
+        follow = `<span class="follow${over ? ' over' : ''}">${over ? 'Follow-up overdue since ' : 'Follow up '}${esc(fmtDate(fromISO(t.follow)))}
+          <button type="button" class="link-btn" data-act="follow-clear" data-id="${t.id}" aria-label="Clear follow-up for ${esc(t.title)}">Clear</button></span>`;
+      } else {
+        follow = `<button type="button" class="add-follow" data-act="follow-set" data-id="${t.id}" data-v="${nextWeek}">+ Follow up ${esc(fmtDate(fromISO(nextWeek)))}</button>`;
+      }
+      return `<div class="wait"><span class="avatar">${esc(name.charAt(0))}</span><div class="body"><span><strong>${esc(name)}</strong> · ${esc(t.title)}</span>${follow}</div></div>`;
+    }).join('') : '<p class="empty" style="border:0;padding:0">Nothing delegated right now.</p>');
+}
+function renderLearning() {
+  const logs = live(S.log);
+  const items = TIER_KEYS.map((k) => {
+    const mine = logs.filter((l) => l.tier === k);
+    if (!mine.length) return '';
+    const pat = learnedReason(k);
+    const c = TIERS[k];
+    if (pat) {
+      const r = REASONS.find((x) => x.id === pat);
+      return `<div class="insight"><span class="dot" style="background:${c.dot};margin-top:4px"></span><div><strong>${c.name}: usually “${esc(r.label)}”. Learned.</strong>Removing ${c.name.toLowerCase()} tasks is now one tap. ${esc(r.tip)}</div></div>`;
+    }
+    const counts = {};
+    mine.forEach((l) => { counts[l.reason] = (counts[l.reason] || 0) + 1; });
+    const topN = Math.max(...Object.values(counts));
+    return `<div class="insight"><span class="dot" style="background:${c.dot};margin-top:4px"></span><div><strong>${c.name}: still learning</strong>Asks why until one reason comes up ${LEARN_AT} times (${topN} so far).</div></div>`;
+  }).join('');
+  $('#learnCard').innerHTML = `<div><h3>What you’re learning</h3><p class="sub">From ${logs.length} removed ${logs.length === 1 ? 'task' : 'tasks'}. Once a pattern is clear, Fourfold stops asking.</p></div>` +
+    (items || '<p class="muted small" style="margin:0">Remove a task and tell Fourfold why. Patterns show up here.</p>');
+}
+function renderSyncChip() {
+  const chip = $('#syncChip');
+  chip.className = 'chip';
+  if (!L.gConnected) { chip.textContent = 'Sync off'; return; }
+  if (L.syncState === 'syncing') { chip.textContent = 'Syncing…'; return; }
+  if (L.syncState === 'signin' || !driveToken()) { chip.classList.add('warn'); chip.textContent = 'Tap to reconnect Drive'; return; }
+  if (L.syncState === 'error') { chip.classList.add('warn'); chip.textContent = 'Sync problem'; chip.title = L.syncMsg || ''; return; }
+  chip.classList.add('ok'); chip.textContent = 'Synced · ' + (L.lastSync ? ago(L.lastSync) : 'Drive');
+}
+function renderAddCard() {
+  document.querySelectorAll('[data-act=mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === ui.mode)));
+  $('#singleBox').hidden = ui.mode !== 'single';
+  $('#dumpBox').hidden = ui.mode !== 'dump';
+  $('#tierPills').innerHTML = '<span class="label">Colour</span>' + [['auto', 'Auto', null]].concat(TIER_KEYS.map((k) => [k, TIERS[k].name, TIERS[k].dot]))
+    .map(([id, label, dot]) => `<button type="button" class="pill" data-act="tier-pick" data-v="${id}" aria-pressed="${ui.draftTier === id}">${dot ? `<span class="dot" style="background:${dot}"></span>` : ''}${label}</button>`).join('');
+  $('#quadPills').innerHTML = '<span class="label">Quadrant</span>' + [['auto', 'Auto']].concat(QUADS.map((q) => [q.id, q.name]))
+    .map(([id, label]) => `<button type="button" class="pill" data-act="quad-pick" data-v="${id}" aria-pressed="${ui.draftQ === id}">${label}</button>`).join('');
+  updatePreview();
+}
+function updatePreview() {
+  const raw = $('#draft').value.trim();
+  const el = $('#preview');
+  if (!raw) { el.innerHTML = '<span class="dot" style="background:#D5D8DE"></span>Type a task to see where it lands.'; return; }
+  const d = infer(raw, ui.draftTier, ui.draftQ);
+  const q = QUADS.find((x) => x.id === d.q).name;
+  const dot = d.suggestRed ? '<span class="dot dashed"></span>' : `<span class="dot" style="background:${TIERS[d.tier].dot}"></span>`;
+  el.innerHTML = `${dot}Lands in ${q} · ${TIERS[d.tier].name}${d.suggestRed ? ' · red suggested, you confirm' : ''}${d.due ? ' · ' + esc(dueLabel(d.due)) : ''}`;
+}
+function updateDumpHint() {
+  const n = splitDump($('#dump').value).length;
+  $('#dumpHint').textContent = n ? `${n} ${n === 1 ? 'to-do' : 'to-dos'} found. They wait in the Inbox and sort themselves after ${INBOX_AUTOSORT_H} hours.` : 'No structure needed. Just get it out of your head.';
+}
+function render() {
+  $('#todayLabel').textContent = today0().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+  renderInbox(); renderQuadrants(); renderColours(); renderCalendar(); renderWaiting(); renderLearning(); renderSyncChip();
+}
+
+/* ---------- calendar: planning ---------- */
+function calStatus() {
+  const st = S.settings;
+  if (st.calMode !== 'smart') return 'none';
+  if (!st.calImportedAt || now() - st.calImportedAt > CAL_STALE_DAYS * DAY) return 'stale';
+  return 'connected';
+}
+function planDays() {
+  const d0 = today0();
+  const days = [d0];
+  if (ui.calRange === 'week') { let d = d0; while (days.length < 5) { d = addDays(d, 1); if (d.getDay() !== 0 && d.getDay() !== 6) days.push(d); } }
+  return days;
+}
+function assignTasks(days) {
+  const open = live(S.tasks).filter((t) => !t.done);
+  const byRank = (a, b) => rank(a) - rank(b);
+  const slots = days.map((d) => ({ d, tasks: [] }));
+  const idxFor = (iso) => {
+    if (!iso) return -1;
+    const diff = dayDiff(iso);
+    if (diff <= 0) return 0;
+    let found = -1;
+    slots.forEach((s, i) => { if (s.d <= fromISO(iso)) found = i; });
+    return found === -1 ? 0 : found;
+  };
+  open.filter((t) => t.q === 'do').sort(byRank).forEach((t) => slots[0].tasks.push(t));
+  const lastISO = toISO(days[days.length - 1]);
+  const plan = open.filter((t) => t.q === 'plan').sort(byRank);
+  let rr = 1;
+  plan.forEach((t) => {
+    if (t.due && t.due <= lastISO) { slots[idxFor(t.due)].tasks.push(t); return; }
+    if (slots.length > 1) { slots[rr].tasks.push(t); rr = rr + 1 >= slots.length ? 1 : rr + 1; }
+  });
+  return slots;
+}
+function busyMinutes(day) {
+  const s = day.getTime(), e = addDays(day, 1).getTime();
+  return S.meetings.filter((m) => m.e > s && m.s < e)
+    .map((m) => [Math.max(0, Math.round((m.s - s) / 6e4)), Math.min(1440, Math.round((m.e - s) / 6e4))])
+    .sort((a, b) => a[0] - b[0]);
+}
+function buildEvents() {
+  const st = S.settings;
+  const mode = st.calMode === 'smart' ? 'smart' : 'hybrid';
+  const block = Math.max(15, +st.blockMin || 45);
+  const out = [];
+  let carry = [];
+  const slots = assignTasks(planDays());
+  slots.forEach((slot, si) => {
+    if (mode === 'hybrid') {
+      if (!slot.tasks.length) return;
+      out.push({ kind: 'allday', d: slot.d, s: -1, title: `Fourfold: ${slot.tasks.length} ${slot.tasks.length === 1 ? 'task' : 'tasks'}`, desc: slot.tasks.map((t) => `[${TIERS[t.tier].name}] ${t.title}`).join('\n') });
+      let start = hmToMin(st.hybridStart, 480);
+      slot.tasks.filter((t) => t.tier === 'red').forEach((t) => { out.push({ kind: 'block', d: slot.d, s: start, e: start + block, task: t }); start += block; });
+      return;
+    }
+    const busy = busyMinutes(slot.d);
+    if (!carry.length && !slot.tasks.length) return;
+    busy.forEach((b) => out.push({ kind: 'busy', d: slot.d, s: b[0], e: b[1] }));
+    const endDay = hmToMin(st.workEnd, 1050);
+    let cursor = hmToMin(st.workStart, 510);
+    if (slot.d.getTime() === today0().getTime()) {
+      const n = new Date(); const nowMin = n.getHours() * 60 + n.getMinutes();
+      cursor = Math.max(cursor, Math.ceil(nowMin / 15) * 15);
+    }
+    const queue = carry.concat(slot.tasks);
+    carry = [];
+    queue.forEach((t) => {
+      let placed = false;
+      while (cursor + block <= endDay) {
+        const clash = busy.find((b) => cursor < b[1] && cursor + block > b[0]);
+        if (clash) { cursor = clash[1]; continue; }
+        out.push({ kind: 'block', d: slot.d, s: cursor, e: cursor + block, task: t });
+        cursor += block + 15; placed = true; break;
+      }
+      if (!placed) { if (si < slots.length - 1) carry.push(t); else out.push({ kind: 'nofit', d: slot.d, s: 9999, task: t }); }
+    });
+  });
+  out.sort((a, b) => (a.d - b.d) || (a.s - b.s));
+  return out;
+}
+
+/* ---------- calendar: .ics export ---------- */
+const icsEsc = (x) => String(x).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+const ymd = (d) => d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
+const stamp = (d, min) => ymd(d) + 'T' + pad(Math.floor(min / 60)) + pad(min % 60) + '00';
+function foldLine(line) {
+  const out = []; let s = line;
+  while (s.length > 60) { out.push(s.slice(0, 60)); s = ' ' + s.slice(60); }
+  out.push(s); return out.join('\r\n');
+}
+function buildICS(events) {
+  const n = new Date();
+  const dtstamp = n.getUTCFullYear() + pad(n.getUTCMonth() + 1) + pad(n.getUTCDate()) + 'T' + pad(n.getUTCHours()) + pad(n.getUTCMinutes()) + pad(n.getUTCSeconds()) + 'Z';
+  const seq = Math.max(0, Math.floor((now() - Date.UTC(2026, 0, 1)) / 6e4));
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Fourfold//Priority Matrix//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Fourfold'];
+  events.forEach((e) => {
+    if (e.kind === 'allday') {
+      lines.push('BEGIN:VEVENT', `UID:fourfold-day-${ymd(e.d)}@fourfold.app`, 'SEQUENCE:' + seq, 'DTSTAMP:' + dtstamp,
+        'DTSTART;VALUE=DATE:' + ymd(e.d), 'DTEND;VALUE=DATE:' + ymd(addDays(e.d, 1)),
+        'SUMMARY:' + icsEsc(e.title), 'DESCRIPTION:' + icsEsc(e.desc),
+        'CLASS:PRIVATE', 'TRANSP:TRANSPARENT', 'X-MICROSOFT-CDO-BUSYSTATUS:FREE', 'END:VEVENT');
+    } else if (e.kind === 'block') {
+      const t = e.task;
+      lines.push('BEGIN:VEVENT', `UID:fourfold-${t.id}@fourfold.app`, 'SEQUENCE:' + seq, 'DTSTAMP:' + dtstamp,
+        'DTSTART:' + stamp(e.d, e.s), 'DTEND:' + stamp(e.d, e.e),
+        'SUMMARY:' + icsEsc(`[${TIERS[t.tier].name}] ${t.title}`),
+        'DESCRIPTION:' + icsEsc(`Fourfold focus block · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || TIERS[t.tier].short}`),
+        'CLASS:PRIVATE', 'TRANSP:OPAQUE', 'X-MICROSOFT-CDO-BUSYSTATUS:BUSY', 'END:VEVENT');
+    }
+  });
+  lines.push('END:VCALENDAR');
+  return lines.map(foldLine).join('\r\n') + '\r\n';
+}
+function downloadFile(name, text, type) {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.style.display = 'none';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+function exportCalendar() {
+  if (calStatus() === 'stale') return;
+  const events = buildEvents().filter((e) => e.kind === 'allday' || e.kind === 'block');
+  if (!events.length) { ui.calNote = 'Nothing to send yet.'; ui.calNoteBad = true; renderCalendar(); return; }
+  const name = ui.calRange === 'week' ? `fourfold-week-${ymd(today0())}.ics` : `fourfold-${ymd(today0())}.ics`;
+  downloadFile(name, buildICS(events), 'text/calendar;charset=utf-8');
+  ui.calNote = `Saved ${name}. Open it and Outlook adds ${events.length} private ${events.length === 1 ? 'event' : 'events'}. Sending a newer file should update these events rather than add copies.`;
+  ui.calNoteBad = false;
+  renderCalendar();
+}
+
+/* ---------- calendar: .ics import (busy times only) ---------- */
+function unfoldICS(text) { return text.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, ''); }
+function parseProp(line) {
+  let inQ = false, i = 0;
+  for (; i < line.length; i++) { const ch = line[i]; if (ch === '"') inQ = !inQ; else if (ch === ':' && !inQ) break; }
+  if (i >= line.length) return null;
+  const left = line.slice(0, i), value = line.slice(i + 1);
+  const parts = left.split(';');
+  const params = {};
+  parts.slice(1).forEach((p) => { const j = p.indexOf('='); if (j > 0) params[p.slice(0, j).toUpperCase()] = p.slice(j + 1).replace(/^"|"$/g, ''); });
+  return { name: parts[0].toUpperCase(), params, value: value.trim() };
+}
+function parseDT(value, params) {
+  const v = (value || '').trim();
+  if ((params && params.VALUE === 'DATE') || /^\d{8}$/.test(v)) {
+    const m = /^(\d{4})(\d{2})(\d{2})/.exec(v); if (!m) return null;
+    return { allDay: true, ms: new Date(+m[1], +m[2] - 1, +m[3]).getTime() };
+  }
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/.exec(v);
+  if (!m) return null;
+  const a = [+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)];
+  // Times with a TZID are read as local wall-clock time (fine when the calendar is in your own time zone).
+  return { allDay: false, ms: m[7] ? Date.UTC(...a) : new Date(...a).getTime() };
+}
+function parseDuration(v) {
+  const m = /^(-)?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(v || '');
+  if (!m) return null;
+  return ((+m[2] || 0) * 7 * DAY + (+m[3] || 0) * DAY + (+m[4] || 0) * 3600e3 + (+m[5] || 0) * 6e4 + (+m[6] || 0) * 1e3) * (m[1] ? -1 : 1);
+}
+const WD = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+function expandRule(start, rule, exset, ws, we) {
+  const out = [];
+  const freq = rule.FREQ, interval = Math.max(1, +(rule.INTERVAL || 1));
+  const count = rule.COUNT ? +rule.COUNT : Infinity;
+  const untilP = rule.UNTIL ? parseDT(rule.UNTIL, {}) : null;
+  const until = untilP ? untilP.ms + (untilP.allDay ? DAY - 1 : 0) : Infinity;
+  const s0 = new Date(start);
+  let n = 0;
+  const take = (d) => {            // returns false when we can stop
+    const t = d.getTime();
+    if (t < start) return true;
+    if (t > until) return false;
+    n++; if (n > count) return false;
+    if (!exset.has(t) && t >= ws - DAY) out.push(t);
+    return t < we;
+  };
+  const skip = (unitMs) => (count === Infinity ? Math.max(0, Math.floor((ws - start) / unitMs) - 2) : 0);
+  if (freq === 'DAILY') {
+    for (let i = skip(interval * DAY), k = 0; k < 4000; i++, k++) { const d = new Date(s0); d.setDate(s0.getDate() + i * interval); if (!take(d)) break; }
+  } else if (freq === 'WEEKLY') {
+    const days = rule.BYDAY ? rule.BYDAY.split(',').map((x) => WD[x.slice(-2)]).filter((x) => x !== undefined).sort((a, b) => a - b) : [s0.getDay()];
+    const wk = new Date(s0); wk.setDate(s0.getDate() - ((s0.getDay() + 6) % 7)); // Monday of first week
+    outer: for (let w = skip(interval * 7 * DAY), k = 0; k < 2000; w++, k++) {
+      for (const dw of days) {
+        const d = new Date(wk); d.setDate(wk.getDate() + w * interval * 7 + ((dw + 6) % 7));
+        d.setHours(s0.getHours(), s0.getMinutes(), s0.getSeconds(), 0);
+        if (d.getTime() < start) continue;
+        if (!take(d)) break outer;
+      }
+    }
+  } else if (freq === 'MONTHLY' || freq === 'YEARLY') {
+    const step = freq === 'MONTHLY' ? interval : interval * 12;
+    const byday = rule.BYDAY && /^(-?\d)(MO|TU|WE|TH|FR|SA|SU)$/.exec(rule.BYDAY);
+    for (let i = skip(step * 28 * DAY), k = 0; k < 600; i++, k++) {
+      const base = new Date(s0.getFullYear(), s0.getMonth() + i * step, 1, s0.getHours(), s0.getMinutes(), s0.getSeconds());
+      let d;
+      if (byday) {
+        const nth = +byday[1], wd = WD[byday[2]];
+        if (nth > 0) { d = new Date(base); d.setDate(1 + ((wd - base.getDay() + 7) % 7) + (nth - 1) * 7); }
+        else { d = new Date(base.getFullYear(), base.getMonth() + 1, 0, base.getHours(), base.getMinutes()); d.setDate(d.getDate() - ((d.getDay() - wd + 7) % 7)); }
+        if (d.getMonth() !== base.getMonth()) continue;
+      } else {
+        d = new Date(base); d.setDate(s0.getDate()); if (d.getMonth() !== base.getMonth()) continue;
+      }
+      if (!take(d)) break;
+    }
+  } else {
+    take(s0);
+  }
+  return out;
+}
+function parseICS(text, ws, we) {
+  const lines = unfoldICS(text).split('\n');
+  const events = []; let cur = null;
+  lines.forEach((line) => {
+    if (/^BEGIN:VEVENT/i.test(line)) { cur = { ex: [] }; return; }
+    if (/^END:VEVENT/i.test(line)) { if (cur) events.push(cur); cur = null; return; }
+    if (!cur) return;
+    const p = parseProp(line); if (!p) return;
+    if (p.name === 'DTSTART') cur.start = parseDT(p.value, p.params);
+    else if (p.name === 'DTEND') cur.end = parseDT(p.value, p.params);
+    else if (p.name === 'DURATION') cur.dur = parseDuration(p.value);
+    else if (p.name === 'RRULE') { cur.rule = {}; p.value.split(';').forEach((kv) => { const [k, v] = kv.split('='); if (k) cur.rule[k.toUpperCase()] = v; }); }
+    else if (p.name === 'EXDATE') p.value.split(',').forEach((v) => { const d = parseDT(v, p.params); if (d) cur.ex.push(d.ms); });
+    else if (p.name === 'RECURRENCE-ID') cur.recId = parseDT(p.value, p.params);
+    else if (p.name === 'UID') cur.uid = p.value;
+    else if (p.name === 'STATUS') cur.status = p.value.toUpperCase();
+    else if (p.name === 'TRANSP') cur.transp = p.value.toUpperCase();
+    else if (p.name === 'X-MICROSOFT-CDO-BUSYSTATUS') cur.busy = p.value.toUpperCase();
+  });
+  const overrides = {};
+  events.forEach((e) => { if (e.recId && e.uid) (overrides[e.uid] = overrides[e.uid] || new Set()).add(e.recId.ms); });
+  const out = [];
+  events.forEach((e) => {
+    if (!e.start || e.start.allDay) return;
+    if (e.status === 'CANCELLED' || e.transp === 'TRANSPARENT' || e.busy === 'FREE') return;
+    const dur = e.end ? e.end.ms - e.start.ms : (e.dur || 0);
+    if (dur <= 0 || dur > DAY) return;
+    let starts = [e.start.ms];
+    if (e.rule && !e.recId) {
+      const exset = new Set(e.ex);
+      (overrides[e.uid] || new Set()).forEach((x) => exset.add(x));
+      starts = expandRule(e.start.ms, e.rule, exset, ws, we);
+    }
+    starts.forEach((s) => { if (s < we && s + dur > ws) out.push({ s, e: s + dur }); });
+  });
+  out.sort((a, b) => a.s - b.s);
+  return out;
+}
+function importCalendarText(text, source) {
+  if (!/BEGIN:VCALENDAR/i.test(text)) throw new Error('That file is not a calendar (.ics) file.');
+  const ws = today0().getTime(), we = addDays(today0(), 21).getTime();
+  const meetings = parseICS(text, ws, we);
+  S.meetings = meetings;   // only start and end times are kept, never titles
+  Object.assign(S.settings, { calMode: 'smart', calImportedAt: now(), calSource: source, updatedAt: now() });
+  ui.calNote = `Read ${meetings.length} busy ${meetings.length === 1 ? 'slot' : 'slots'} for the next 3 weeks. Smart blocks are on.`;
+  ui.calNoteBad = false;
+  commit();
+}
+async function importFromLink(url) {
+  const u = url.trim().replace(/^webcal:/i, 'https:');
+  if (!/^https:\/\//i.test(u)) throw new Error('Paste the full https:// or webcal:// link.');
+  let res;
+  try { res = await fetch(u, { cache: 'no-store' }); }
+  catch (e) { throw new Error('Your browser blocked reading that link; Outlook doesn’t allow other web apps to read it directly. Open the link, save the .ics file, and use “Import calendar file” instead.'); }
+  if (!res.ok) throw new Error('The link answered with error ' + res.status + '.');
+  importCalendarText(await res.text(), 'link');
+}
+function renderCalendar() {
+  const st = calStatus();
+  const smart = S.settings.calMode === 'smart';
+  const events = st === 'stale' ? [] : buildEvents();
+  const d0 = today0().getTime();
+  const label = (d) => (d.getTime() === d0 ? 'Today' : DAYS[d.getDay()]);
+  const rows = events.slice(0, 12).map((e) => {
+    if (e.kind === 'allday') return `<div class="ev"><span class="when">${label(e.d)} all day</span><span class="dot sm" style="background:#15171C"></span><span class="what">${esc(e.title)}</span></div>`;
+    if (e.kind === 'busy') return `<div class="ev busy"><span class="when">${label(e.d)} ${hm(e.s)}</span><span class="dot sm" style="background:#C4C8CF"></span><span class="what">Busy until ${hm(e.e)}</span></div>`;
+    const c = TIERS[e.task.tier];
+    if (e.kind === 'nofit') return `<div class="ev nofit"><span class="when">${label(e.d)} —</span><span class="dot sm" style="background:${c.dot}"></span><span class="what">${esc(e.task.title)} (no free slot${ui.calRange === 'today' ? ' today, try Next 5 workdays' : ''})</span></div>`;
+    return `<div class="ev"><span class="when">${label(e.d)} ${hm(e.s)}</span><span class="dot sm" style="background:${c.dot}"></span><span class="what">${esc(e.task.title)} · private</span></div>`;
+  }).join('');
+  const imported = S.settings.calImportedAt ? ago(S.settings.calImportedAt) : '';
+  $('#calCard').innerHTML = `
+    <h3>Send to Outlook</h3>
+    <div class="mode-box">
+      <div class="top-line"><strong>Mode: ${smart ? 'Smart blocks' : 'Hybrid'}</strong><span class="muted small">${smart ? (st === 'stale' ? 'Calendar out of date' : 'Calendar read ' + imported) : 'Default · no access needed'}</span></div>
+      <p>${smart ? `Each task becomes a private ${S.settings.blockMin}-minute focus block, fitted between your meetings. Stays on until you disconnect.`
+        : `One all-day summary per day, plus private focus blocks for red tasks only. Red blocks start at ${esc(S.settings.hybridStart)} because Fourfold can’t see your meetings.`}</p>
+      <div class="row">
+        <label class="btn small file-btn">${smart ? 'Refresh calendar file' : 'Import calendar file'}<input type="file" accept=".ics,text/calendar" data-act="cal-file" hidden></label>
+        <button type="button" class="btn small" data-act="cal-link-toggle">Use published link</button>
+        ${smart ? '<button type="button" class="btn small ghost" data-act="cal-disconnect">Disconnect, back to hybrid</button>' : ''}
+      </div>
+      ${ui.showLink ? `<div class="row"><input type="url" id="calLink" placeholder="webcal://… or https://….ics" aria-label="Published calendar link" style="flex:1 1 220px;width:auto"><button type="button" class="btn small primary" data-act="cal-link-go">Read</button></div>` : ''}
+    </div>
+    ${st === 'stale' ? `<div class="alert-box" role="alert"><strong>Your calendar is out of date${imported ? ' (last read ' + imported + ')' : ''}.</strong>Smart blocks are paused. Fourfold won’t switch back to hybrid on its own. Refresh the calendar file, or disconnect to use hybrid.</div>` : `
+    <div class="seg full" role="group" aria-label="Range">
+      <button type="button" data-act="cal-range" data-v="today" aria-pressed="${ui.calRange === 'today'}">Today</button>
+      <button type="button" data-act="cal-range" data-v="week" aria-pressed="${ui.calRange === 'week'}">Next 5 workdays</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:8px">${rows || '<p class="muted small" style="margin:0">Nothing to schedule. Do now and Plan tasks show up here.</p>'}${events.length > 12 ? `<span class="muted small">+ ${events.length - 12} more</span>` : ''}</div>
+    <button type="button" class="btn primary" data-act="cal-export">Download for Outlook (.ics)</button>`}
+    ${ui.calNote ? `<p class="${ui.calNoteBad ? 'note-bad' : 'note-ok'}">${esc(ui.calNote)}</p>` : ''}
+    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Every event is marked private, so colleagues see only “busy”. From your calendar, Fourfold keeps only busy times, never meeting titles.</p>`;
+}
+
+/* ---------- Google Drive sync ---------- */
+const driveToken = () => (L.gToken && L.gTokenExp > now() + 60e3 ? L.gToken : null);
+function loadGsi() {
+  if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = () => res(); s.onerror = () => rej(new Error('Could not load Google sign-in. Check your connection.'));
+    document.head.appendChild(s);
+  });
+}
+async function driveSignIn() {
+  if (!L.gClientId) throw new Error('Add your Google OAuth Client ID first.');
+  await loadGsi();
+  await new Promise((res, rej) => {
+    const client = google.accounts.oauth2.initTokenClient({
+      client_id: L.gClientId,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      callback: (r) => {
+        if (r.error) { rej(new Error(r.error_description || r.error)); return; }
+        L.gToken = r.access_token; L.gTokenExp = now() + (Number(r.expires_in) || 3600) * 1000;
+        L.gConnected = true; L.syncState = 'ok'; saveLocal(); res();
+      },
+      error_callback: (e) => rej(new Error(e && e.type === 'popup_closed' ? 'The Google window was closed.' : 'Google sign-in did not finish.'))
+    });
+    client.requestAccessToken({ prompt: L.gEverConsented ? '' : 'consent' });
+  });
+  L.gEverConsented = true; saveLocal();
+}
+async function driveFetch(url, opts = {}) {
+  const token = driveToken();
+  if (!token) { const e = new Error('signin'); throw e; }
+  const r = await fetch(url, Object.assign({}, opts, { headers: Object.assign({}, opts.headers || {}, { Authorization: 'Bearer ' + token }) }));
+  if (r.status === 401) { L.gToken = null; saveLocal(); throw new Error('signin'); }
+  if (!r.ok) { const e = new Error('Drive error ' + r.status); e.status = r.status; throw e; }
+  return r;
+}
+async function driveFind() {
+  const q = encodeURIComponent(`name='${DRIVE_FILE}' and trashed=false`);
+  const r = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,modifiedTime)&orderBy=modifiedTime%20desc&spaces=drive`);
+  const j = await r.json();
+  return j.files && j.files.length ? j.files[0].id : null;
+}
+async function driveRead(id) { return (await driveFetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`)).json(); }
+async function driveCreate(data) {
+  const b = 'fourfold' + Date.now();
+  const body = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: DRIVE_FILE, mimeType: 'application/json' })}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(data)}\r\n--${b}--`;
+  const r = await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body });
+  return (await r.json()).id;
+}
+async function driveWrite(id, data) {
+  await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+}
+function mergeList(a = [], b = []) {
+  const m = new Map();
+  a.concat(b).forEach((it) => { if (!it || !it.id) return; const c = m.get(it.id); if (!c || (it.updatedAt || 0) > (c.updatedAt || 0)) m.set(it.id, it); });
+  return Array.from(m.values());
+}
+function mergeData(a, b) {
+  a = normalise(a); b = normalise(b);
+  const out = normalise(null);
+  out.tasks = mergeList(a.tasks, b.tasks);
+  out.inbox = mergeList(a.inbox, b.inbox);
+  out.log = mergeList(a.log, b.log);
+  const newer = (b.settings.updatedAt || 0) > (a.settings.updatedAt || 0) ? b : a;
+  out.settings = Object.assign(out.settings, newer.settings);
+  out.meetings = newer.meetings;
+  return out;
+}
+function prune(d) {
+  const cut = now() - 30 * DAY, doneCut = now() - 90 * DAY;
+  d.tasks = d.tasks.filter((t) => !(t.deleted && t.updatedAt < cut) && !(t.done && (t.doneAt || 0) < doneCut));
+  d.inbox = d.inbox.filter((i) => !(i.deleted && i.updatedAt < cut));
+  d.log = d.log.filter((l) => !(l.deleted && l.updatedAt < cut));
+  return d;
+}
+let syncTimer = null, syncing = false, syncAgain = false;
+function scheduleSync() { if (!L.gConnected) return; clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 2500); }
+async function syncNow() {
+  if (!L.gConnected) { renderSyncChip(); return; }
+  if (!driveToken()) { L.syncState = 'signin'; saveLocal(); renderSyncChip(); return; }
+  if (syncing) { syncAgain = true; return; }
+  syncing = true; L.syncState = 'syncing'; renderSyncChip();
+  try {
+    let id = L.gFileId || await driveFind();
+    let remote = null;
+    if (id) {
+      try { remote = await driveRead(id); }
+      catch (e) { if (e.status === 404) { id = await driveFind(); remote = id ? await driveRead(id) : null; } else throw e; }
+    }
+    const before = JSON.stringify(S);
+    S = prune(remote ? mergeData(S, remote) : S);
+    persist();
+    const out = JSON.stringify(S);
+    if (!id) id = await driveCreate(S);
+    else if (!remote || out !== JSON.stringify(normalise(remote))) await driveWrite(id, S);
+    L.gFileId = id; L.lastSync = now(); L.syncState = 'ok'; L.syncMsg = '';
+    saveLocal();
+    if (before !== out) render();
+  } catch (e) {
+    L.syncState = e.message === 'signin' ? 'signin' : 'error';
+    L.syncMsg = e.message; saveLocal();
+  } finally {
+    syncing = false; renderSyncChip(); updateDriveStatus();
+    if (syncAgain) { syncAgain = false; scheduleSync(); }
+  }
+}
+function updateDriveStatus() {
+  const el = $('#driveStatus'); if (!el) return;
+  el.textContent = !L.gConnected ? 'Not connected.' :
+    L.syncState === 'error' ? 'Problem: ' + L.syncMsg :
+    !driveToken() ? 'Connected, but Google needs you to sign in again. Tap “Connect Google Drive”.' :
+    'Connected. Last sync ' + (L.lastSync ? ago(L.lastSync) : 'not yet') + '.';
+}
+
+/* ---------- optional Claude sort ---------- */
+async function sortWithClaude() {
+  const items = live(S.inbox);
+  if (!items.length) return;
+  if (!L.apiKey) { showToast('Add your Anthropic API key in Settings to use Claude sorting.'); openSettings(); return; }
+  ui.claudeBusy = true; renderInbox();
+  const d0 = today0();
+  const system = `You turn rough meeting notes into to-dos. Today is ${DAYS_LONG[d0.getDay()]} ${toISO(d0)}.
+For each note, in the same order, return {"title": a short task starting with a verb, "colour": "red"|"blue"|"green"|"gray", "quadrant": "do"|"plan"|"delegate"|"later", "due": "YYYY-MM-DD" or null, "who": the person to delegate to, or ""}.
+Colours: red = CEO, board, key clients, or clear bottom-line/ROI impact; blue = team and peers; green = the user's own growth or health; gray = admin.
+Quadrants: do = urgent and high impact; plan = high impact, not urgent; delegate = urgent, lower impact; later = neither.
+Reply with the JSON array only.`;
+  try {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': L.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify({ model: L.model || DEFAULT_MODEL, max_tokens: 200 + items.length * 90, system, messages: [{ role: 'user', content: JSON.stringify(items.map((i) => i.text)) }] })
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(res.status === 401 ? 'Claude rejected the API key.' : (j.error && j.error.message) || 'Claude request failed (' + res.status + ').');
+    const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+    const arr = JSON.parse(text.slice(text.indexOf('['), text.lastIndexOf(']') + 1));
+    if (!Array.isArray(arr)) throw new Error('Claude returned something unexpected.');
+    items.forEach((it, i) => {
+      const r = arr[i] || {};
+      const fallback = infer(it.text);
+      const colour = TIER_KEYS.includes(r.colour) ? r.colour : (fallback.suggestRed ? 'red' : fallback.tier);
+      const isRed = colour === 'red';
+      const tier = isRed ? (fallback.tier === 'red' ? 'gray' : fallback.tier) : colour;
+      const q = QUADS.some((x) => x.id === r.quadrant) ? r.quadrant : fallback.q;
+      const due = /^\d{4}-\d{2}-\d{2}$/.test(r.due || '') ? r.due : fallback.due;
+      S.tasks.unshift(newTask({
+        title: (r.title && String(r.title).trim()) || cleanTitle(it.text), tier, tag: TIERS[tier].short, q, due,
+        who: q === 'delegate' && r.who ? String(r.who).slice(0, 40) : '', suggestRed: isRed, suggestTag: isRed ? (fallback.suggestTag || 'Exec & ROI') : ''
+      }));
+      it.deleted = true; it.updatedAt = now();
+    });
+    const tokens = j.usage ? ` (${(j.usage.input_tokens || 0) + (j.usage.output_tokens || 0)} tokens)` : '';
+    showToast(`Claude sorted ${items.length} ${items.length === 1 ? 'item' : 'items'}${tokens}. Red stays a suggestion until you confirm.`);
+    commit();
+  } catch (e) {
+    showToast(e.message || 'Claude sorting failed.');
+  } finally {
+    ui.claudeBusy = false; renderInbox();
+  }
+}
+
+/* ---------- dialogs ---------- */
+function openEditor(id) {
+  const t = getTask(id); if (!t) return;
+  ui.editingId = id;
+  const f = $('#editForm');
+  f.title.value = t.title; f.tier.value = t.tier; f.q.value = t.q; f.tag.value = t.tag || '';
+  f.due.value = t.due || ''; f.who.value = t.who || ''; f.follow.value = t.follow || '';
+  $('#editDlg').showModal();
+}
+function saveEditor() {
+  const t = getTask(ui.editingId); if (!t) return;
+  const f = $('#editForm');
+  const tier = f.tier.value;
+  const patch = { title: f.title.value.trim() || t.title, tier, q: f.q.value, due: f.due.value || null, who: f.who.value.trim(), follow: f.follow.value || null };
+  const tagIn = f.tag.value.trim();
+  patch.tag = tier !== t.tier && (!tagIn || tagIn === t.tag) ? (tier === 'red' && t.suggestTag ? t.suggestTag : TIERS[tier].short) : (tagIn || TIERS[tier].short);
+  if (tier === 'red') { patch.suggestRed = false; }
+  patchTask(t.id, patch);
+}
+function openSettings() {
+  const f = $('#settingsForm');
+  f.gClientId.value = L.gClientId || ''; f.apiKey.value = L.apiKey || ''; f.model.value = L.model || DEFAULT_MODEL;
+  f.workStart.value = S.settings.workStart; f.workEnd.value = S.settings.workEnd; f.blockMin.value = S.settings.blockMin; f.hybridStart.value = S.settings.hybridStart;
+  updateDriveStatus();
+  $('#settingsDlg').showModal();
+}
+function saveSettings() {
+  const f = $('#settingsForm');
+  L.gClientId = f.gClientId.value.trim(); L.apiKey = f.apiKey.value.trim(); L.model = f.model.value.trim() || DEFAULT_MODEL; saveLocal();
+  const st = S.settings;
+  const next = { workStart: f.workStart.value || '08:30', workEnd: f.workEnd.value || '17:30', blockMin: Math.min(180, Math.max(15, +f.blockMin.value || 45)), hybridStart: f.hybridStart.value || '08:00' };
+  if (Object.keys(next).some((k) => String(st[k]) !== String(next[k]))) { Object.assign(st, next, { updatedAt: now() }); }
+  commit();
+}
+
+/* ---------- example data ---------- */
+function loadExamples() {
+  const d0 = today0(); const iso = (n) => toISO(addDays(d0, n));
+  const t = now();
+  const ex = [
+    { title: 'Finalise Q4 board deck', tier: 'red', tag: 'CEO', q: 'do', due: iso(0), touchedAt: t - 4 * DAY },
+    { title: 'Approve Acme renewal pricing', tier: 'red', tag: 'Key client', q: 'do', due: iso(1) },
+    { title: 'Unblock the onboarding email fix', tier: 'blue', tag: 'Team', q: 'do', due: iso(0) },
+    { title: 'Reply to Acme procurement questions', tier: 'gray', tag: 'Admin', q: 'do', due: iso(1), suggestRed: true, suggestTag: 'Key client' },
+    { title: 'Draft 2027 cost-saving plan', tier: 'red', tag: 'ROI', q: 'plan', due: iso(4) },
+    { title: 'Prep 1:1s with new hires', tier: 'blue', tag: 'Team', q: 'plan', due: iso(3) },
+    { title: 'Finish leadership course module', tier: 'green', tag: 'You', q: 'plan' },
+    { title: 'Compile monthly expense report', tier: 'gray', tag: 'Admin', q: 'delegate', who: 'Sarah', follow: iso(7) },
+    { title: 'Answer vendor security questionnaire', tier: 'blue', tag: 'Team', q: 'delegate', who: 'Tom', follow: iso(-2) },
+    { title: 'Book the team offsite venue', tier: 'gray', tag: 'Admin', q: 'delegate', who: 'Lina' },
+    { title: 'Tidy the shared drive', tier: 'gray', tag: 'Admin', q: 'later' },
+    { title: 'Read the newsletter backlog', tier: 'green', tag: 'You', q: 'later' }
+  ];
+  ex.forEach((e) => S.tasks.push(newTask(e)));
+  S.inbox.push({ id: uid(), text: 'Ask Marc for Q3 churn numbers', at: t - 6 * 3600e3, updatedAt: t, deleted: false },
+    { id: uid(), text: 'Call CEO about pricing tomorrow', at: t - 6 * 3600e3, updatedAt: t, deleted: false });
+  showToast('Example tasks added. Delete them any time.');
+  commit();
+}
+
+/* ---------- events ---------- */
+document.addEventListener('click', async (ev) => {
+  const el = ev.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act, id = el.dataset.id, v = el.dataset.v;
+  if (el.tagName === 'INPUT' && el.type === 'file') return;
+  switch (act) {
+    case 'mode': ui.mode = v; renderAddCard(); (v === 'dump' ? $('#dump') : $('#draft')).focus(); break;
+    case 'tier-pick': ui.draftTier = v; renderAddCard(); break;
+    case 'quad-pick': ui.draftQ = v; renderAddCard(); break;
+    case 'add': addFromDraft(); break;
+    case 'save-dump': saveDump(); break;
+    case 'toggle': { const t = getTask(id); if (t) patchTask(id, { done: !t.done, doneAt: !t.done ? now() : null }); break; }
+    case 'edit': openEditor(id); break;
+    case 'edit-cancel': $('#editDlg').close(); break;
+    case 'delete': askDelete(id); break;
+    case 'reason': removeTask(id, v || null, false); break;
+    case 'del-cancel': ui.deletingId = null; render(); break;
+    case 'red-yes': { const t = getTask(id); if (t) patchTask(id, { tier: 'red', tag: t.suggestTag || 'Exec & ROI', suggestRed: false }); break; }
+    case 'red-no': patchTask(id, { suggestRed: false }, false); break;
+    case 'touch': patchTask(id, {}); showToast('Marked as still in progress.'); break;
+    case 'undo': if (ui.toast && ui.toast.undo) { const fn = ui.toast.undo; $('#toast').hidden = true; ui.toast = null; fn(); } break;
+    case 'filter': ui.filter = ui.filter === v && v !== 'all' ? 'all' : v; render(); break;
+    case 'inbox-accept': acceptInbox(id); commit(); break;
+    case 'inbox-edit': { const it = S.inbox.find((x) => x.id === id); if (it) { it.deleted = true; it.updatedAt = now(); ui.mode = 'single'; renderAddCard(); $('#draft').value = it.text; updatePreview(); commit(); setTab('capture'); $('#draft').focus(); } break; }
+    case 'inbox-discard': { const it = S.inbox.find((x) => x.id === id); if (it) { it.deleted = true; it.updatedAt = now(); commit(); showToast('Discarded.', () => { it.deleted = false; it.updatedAt = now(); commit(); }); } break; }
+    case 'accept-all': live(S.inbox).forEach((it) => acceptInbox(it.id)); commit(); break;
+    case 'claude-sort': sortWithClaude(); break;
+    case 'follow-set': patchTask(id, { follow: v }, false); break;
+    case 'follow-clear': patchTask(id, { follow: null }, false); break;
+    case 'cal-range': ui.calRange = v; ui.calNote = ''; renderCalendar(); break;
+    case 'cal-export': exportCalendar(); break;
+    case 'cal-link-toggle': ui.showLink = !ui.showLink; renderCalendar(); if (ui.showLink) $('#calLink').focus(); break;
+    case 'cal-link-go': {
+      const url = $('#calLink').value;
+      try { await importFromLink(url); ui.showLink = false; } catch (e) { ui.calNote = e.message; ui.calNoteBad = true; }
+      renderCalendar(); break;
+    }
+    case 'cal-disconnect':
+      S.meetings = []; Object.assign(S.settings, { calMode: 'hybrid', calImportedAt: null, calSource: '', updatedAt: now() });
+      ui.calNote = 'Back to hybrid. Your meeting times were removed from Fourfold.'; ui.calNoteBad = false; commit(); break;
+    case 'tab': setTab(v); break;
+    case 'open-settings': openSettings(); break;
+    case 'settings-cancel': $('#settingsDlg').close(); break;
+    case 'sync-chip': if (L.gConnected && !driveToken()) { try { await driveSignIn(); await syncNow(); } catch (e) { showToast(e.message); } } else if (L.gConnected) { syncNow(); } else openSettings(); break;
+    case 'drive-connect': {
+      const f = $('#settingsForm'); L.gClientId = f.gClientId.value.trim(); saveLocal();
+      try { await driveSignIn(); await syncNow(); } catch (e) { L.syncMsg = e.message; showToast(e.message); }
+      updateDriveStatus(); renderSyncChip(); break;
+    }
+    case 'drive-sync': if (!driveToken() && L.gConnected) { try { await driveSignIn(); } catch (e) { showToast(e.message); break; } } await syncNow(); break;
+    case 'drive-disconnect':
+      if (L.gToken && window.google && google.accounts && google.accounts.oauth2) { try { google.accounts.oauth2.revoke(L.gToken, () => {}); } catch (e) { /* ignore */ } }
+      Object.assign(L, { gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, syncState: 'off', syncMsg: '' }); saveLocal();
+      updateDriveStatus(); renderSyncChip(); break;
+    case 'backup': downloadFile(`fourfold-backup-${ymd(today0())}.json`, JSON.stringify(S, null, 1), 'application/json'); break;
+    case 'examples': loadExamples(); if ($('#settingsDlg').open) $('#settingsDlg').close(); break;
+    case 'wipe':
+      if (confirm('Delete all tasks, inbox items and learning on this device? If Drive sync is on, disconnect it first or the data comes back from Drive.')) {
+        S = blank(); persist(); render(); $('#settingsDlg').close(); showToast('All data on this device deleted.');
+      }
+      break;
+  }
+});
+document.addEventListener('change', async (ev) => {
+  const el = ev.target;
+  if (el.dataset.act === 'cal-file' && el.files && el.files[0]) {
+    try { importCalendarText(await el.files[0].text(), 'file'); }
+    catch (e) { ui.calNote = e.message; ui.calNoteBad = true; renderCalendar(); }
+    el.value = '';
+  }
+  if (el.dataset.act === 'restore' && el.files && el.files[0]) {
+    try {
+      const data = JSON.parse(await el.files[0].text());
+      S = mergeData(S, data); commit(); showToast('Backup restored and merged.');
+    } catch (e) { showToast('That file is not a Fourfold backup.'); }
+    el.value = '';
+  }
+});
+$('#draft').addEventListener('input', updatePreview);
+$('#draft').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addFromDraft(); } });
+$('#dump').addEventListener('input', updateDumpHint);
+$('#dump').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveDump(); } });
+$('#editForm').addEventListener('submit', (e) => { if (e.submitter && e.submitter.value === 'save') saveEditor(); });
+$('#settingsForm').addEventListener('submit', (e) => { if (e.submitter && e.submitter.value === 'save') saveSettings(); });
+
+/* drag and drop between quadrants (desktop) */
+document.addEventListener('dragstart', (e) => {
+  const row = e.target.closest && e.target.closest('[data-drag]'); if (!row) return;
+  e.dataTransfer.setData('text/plain', row.dataset.drag); e.dataTransfer.effectAllowed = 'move'; row.classList.add('dragging');
+});
+document.addEventListener('dragend', (e) => { const row = e.target.closest && e.target.closest('[data-drag]'); if (row) row.classList.remove('dragging'); document.querySelectorAll('.quad.drop').forEach((q) => q.classList.remove('drop')); });
+document.addEventListener('dragover', (e) => { const q = e.target.closest && e.target.closest('[data-drop]'); if (!q) return; e.preventDefault(); document.querySelectorAll('.quad.drop').forEach((x) => x !== q && x.classList.remove('drop')); q.classList.add('drop'); });
+document.addEventListener('drop', (e) => {
+  const q = e.target.closest && e.target.closest('[data-drop]'); if (!q) return;
+  e.preventDefault(); q.classList.remove('drop');
+  const id = e.dataTransfer.getData('text/plain'); const t = getTask(id);
+  if (t && t.q !== q.dataset.drop) patchTask(id, { q: q.dataset.drop });
+});
+
+function setTab(tab) {
+  document.body.dataset.tab = tab;
+  document.querySelectorAll('[data-act=tab]').forEach((b) => { if (b.dataset.v === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
+  window.scrollTo(0, 0);
+}
+
+/* ---------- start ---------- */
+function tick() {
+  if (autoSortInbox()) commit(); else render();
+}
+renderAddCard();
+tick();
+setInterval(tick, 10 * 60e3);
+setInterval(() => { if (document.visibilityState === 'visible' && L.gConnected && driveToken()) syncNow(); }, 90e3);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tick(); if (L.gConnected && driveToken()) syncNow(); } });
+window.addEventListener('storage', (e) => { if (e.key === DATA_KEY) { S = normalise(readJSON(DATA_KEY)); render(); } });
+if (L.gConnected && driveToken()) syncNow();
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});

@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#15171C">
+<meta name="description" content="Fourfold: a colour-coded four-quadrant to-do list.">
+<title>Fourfold</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-tab="tasks">
+<div class="wrap">
+
+<header class="top">
+  <div class="brand">
+    <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><rect width="12" height="12" rx="3" fill="#D1293D"/><rect x="16" width="12" height="12" rx="3" fill="#2D6BE0"/><rect y="16" width="12" height="12" rx="3" fill="#1F9D6B"/><rect x="16" y="16" width="12" height="12" rx="3" fill="#8A909A"/></svg>
+    <span class="logo">Fourfold</span>
+    <span class="sep" aria-hidden="true"></span>
+    <span id="todayLabel" class="muted"></span>
+  </div>
+  <div class="top-right">
+    <span class="rule muted"><strong>Colour</strong> = who it’s for · <strong>Quadrant</strong> = when you’ll do it</span>
+    <button type="button" id="syncChip" class="chip" data-act="sync-chip">Sync off</button>
+    <button type="button" class="icon-btn" data-act="open-settings" aria-label="Settings">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="layout">
+  <div class="col-main">
+
+    <section id="addCard" class="card pane-capture" aria-label="Add tasks">
+      <div class="seg" role="group" aria-label="Input mode">
+        <button type="button" data-act="mode" data-v="single" aria-pressed="true">Single task</button>
+        <button type="button" data-act="mode" data-v="dump" aria-pressed="false">Brain dump</button>
+      </div>
+      <div id="singleBox">
+        <div class="row">
+          <input id="draft" type="text" autocomplete="off" aria-label="New task" placeholder="Add a task… try “Budget review @ceo tomorrow”">
+          <button type="button" class="btn primary" data-act="add">Add task</button>
+        </div>
+        <div class="pill-rows">
+          <div class="pills" role="group" aria-label="Colour" id="tierPills"></div>
+          <div class="pills" role="group" aria-label="Quadrant" id="quadPills"></div>
+        </div>
+        <p class="hint"><span id="preview" class="preview"></span>
+          <span class="muted">Red is never set automatically. @ceo, @board, €, “client” or ROI only suggest it.</span></p>
+      </div>
+      <div id="dumpBox" hidden>
+        <textarea id="dump" rows="4" aria-label="Brain dump" placeholder="In a meeting? Type or paste anything. One line, sentence or comma per to-do, e.g. “Marc churn numbers, NDA legal, call CEO about pricing”"></textarea>
+        <div class="row between">
+          <span id="dumpHint" class="muted small">No structure needed. Just get it out of your head.</span>
+          <button type="button" class="btn primary" data-act="save-dump">Save to Inbox</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="inboxCard" class="card dashed pane-capture" aria-label="Inbox" hidden></section>
+
+    <section id="quadGrid" class="quad-grid pane-tasks" aria-label="Quadrants"></section>
+  </div>
+
+  <aside class="col-side">
+    <section id="colours" class="card pane-tasks" aria-label="Colours"></section>
+    <section id="calCard" class="card pane-calendar" aria-label="Send to Outlook"></section>
+    <section id="waitCard" class="card pane-more" aria-label="Waiting on"></section>
+    <section id="learnCard" class="card pane-more" aria-label="What you are learning"></section>
+  </aside>
+</div>
+</div>
+
+<div id="toast" class="toast" role="status" hidden></div>
+
+<nav class="bottom-nav" aria-label="Sections">
+  <button type="button" data-act="tab" data-v="tasks" aria-current="page">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>Tasks</button>
+  <button type="button" data-act="tab" data-v="capture">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l3-8h10l3 8v6H4z"/><path d="M4 13h5l1 2h4l1-2h5"/></svg><span>Capture<span id="navInbox"></span></span></button>
+  <button type="button" data-act="tab" data-v="calendar">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>Calendar</button>
+  <button type="button" data-act="tab" data-v="more">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"/></svg>Follow-ups</button>
+</nav>
+
+<dialog id="editDlg" aria-labelledby="editTitle">
+  <form method="dialog" id="editForm" class="dlg">
+    <h2 id="editTitle">Edit task</h2>
+    <label>Task<input name="title" type="text" required></label>
+    <div class="two">
+      <label>Colour<select name="tier">
+        <option value="red">Red · Exec &amp; ROI</option><option value="blue">Blue · Team</option>
+        <option value="green">Green · You</option><option value="gray">Grey · Admin</option></select></label>
+      <label>Quadrant<select name="q">
+        <option value="do">1 · Do now</option><option value="plan">2 · Plan</option>
+        <option value="delegate">3 · Delegate</option><option value="later">4 · Later</option></select></label>
+    </div>
+    <div class="two">
+      <label>Label<input name="tag" type="text" placeholder="e.g. CEO, Key client"></label>
+      <label>Due<input name="due" type="date"></label>
+    </div>
+    <div class="two">
+      <label>Delegated to<input name="who" type="text" placeholder="Name"></label>
+      <label>Follow up on<input name="follow" type="date"></label>
+    </div>
+    <p class="muted small">Picking Red here counts as your confirmation.</p>
+    <div class="row end">
+      <button type="button" class="btn" data-act="edit-cancel">Cancel</button>
+      <button type="submit" class="btn primary" value="save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="settingsDlg" aria-labelledby="setTitle">
+  <form method="dialog" class="dlg" id="settingsForm">
+    <h2 id="setTitle">Settings</h2>
+
+    <fieldset>
+      <legend>Google Drive sync</legend>
+      <p class="muted small">Keeps one small file, <code>fourfold-data.json</code>, in your Drive so every device stays in step. The README explains how to get a Client ID (about 5 minutes, free).</p>
+      <label>Google OAuth Client ID<input name="gClientId" type="text" autocomplete="off" placeholder="xxxx.apps.googleusercontent.com"></label>
+      <div class="row">
+        <button type="button" class="btn primary" data-act="drive-connect">Connect Google Drive</button>
+        <button type="button" class="btn" data-act="drive-sync">Sync now</button>
+        <button type="button" class="btn ghost" data-act="drive-disconnect">Disconnect</button>
+      </div>
+      <p id="driveStatus" class="muted small"></p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Claude (optional)</legend>
+      <p class="muted small">Only used when you tap “Sort with Claude”: one request for the whole inbox. Your key stays on this device and is never synced.</p>
+      <label>Anthropic API key<input name="apiKey" type="password" autocomplete="off" placeholder="sk-ant-…"></label>
+      <label>Model<input name="model" type="text" autocomplete="off"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Calendar</legend>
+      <div class="three">
+        <label>Workday starts<input name="workStart" type="time"></label>
+        <label>Workday ends<input name="workEnd" type="time"></label>
+        <label>Block length (min)<input name="blockMin" type="number" min="15" max="180" step="15"></label>
+      </div>
+      <label>Hybrid: red blocks start at<input name="hybridStart" type="time"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Data</legend>
+      <div class="row wrap">
+        <button type="button" class="btn" data-act="backup">Download backup</button>
+        <label class="btn file-btn">Restore backup<input type="file" accept="application/json,.json" data-act="restore" hidden></label>
+        <button type="button" class="btn" data-act="examples">Load example tasks</button>
+        <button type="button" class="btn danger" data-act="wipe">Delete all data</button>
+      </div>
+    </fieldset>
+
+    <div class="row end">
+      <button type="button" class="btn" data-act="settings-cancel">Close</button>
+      <button type="submit" class="btn primary" value="save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
