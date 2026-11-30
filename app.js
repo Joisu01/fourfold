@@ -500,13 +500,13 @@ function busyMinutes(day, list = S.meetings) {
     .map((m) => [Math.max(0, Math.round((m.s - s) / 6e4)), Math.min(1440, Math.round((m.e - s) / 6e4))])
     .sort((a, b) => a[0] - b[0]);
 }
-function buildEvents() {
+function buildEvents(range) {
   const st = S.settings;
   const mode = st.calMode === 'smart' ? 'smart' : 'hybrid';
   const block = Math.max(15, +st.blockMin || 45);
   const out = [];
   let carry = [];
-  const slots = assignTasks(planDays());
+  const slots = assignTasks(planDays(range || ui.calRange));
   slots.forEach((slot, si) => {
     if (mode === 'hybrid') {
       if (!slot.tasks.length) return;
@@ -754,46 +754,82 @@ function renderOutlookCard() {
     <div style="display:flex;flex-direction:column;gap:8px"><strong class="small">Upcoming focus blocks</strong>${rows || '<p class="muted small" style="margin:0">No upcoming blocks yet.</p>'}</div>
     <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Blocks are private and shown as free, so they never block meetings and colleagues can’t see what they are. Fourfold reads only start and end times of your meetings, never titles or attendees.</p>`;
 }
+function upcomingBlocks() {
+  // What will be (or is) in the calendar for the next 5 workdays.
+  const tnow = now();
+  if (L.paOn && (S.paBlocks || []).length) {
+    return { from: 'outlook', rows: S.paBlocks.filter((b) => b.e > tnow && getTask(b.taskId)).map((b) => ({ task: getTask(b.taskId), s: b.s })), nofit: [] };
+  }
+  const ev = buildEvents('week');
+  return {
+    from: 'plan',
+    rows: ev.filter((e) => e.kind === 'block').map((e) => ({ task: e.task, s: minToDate(e.d, e.s).getTime() })),
+    nofit: ev.filter((e) => e.kind === 'nofit').map((e) => e.task)
+  };
+}
 function renderCalendar() {
   if (S.settings.calSource === 'outlook' && S.settings.calMode === 'smart') { renderOutlookCard(); return; }
   const st = calStatus();
   const smart = S.settings.calMode === 'smart';
-  const events = st === 'stale' ? [] : buildEvents();
-  const d0 = today0().getTime();
-  const label = (d) => (d.getTime() === d0 ? 'Today' : DAYS[d.getDay()]);
-  const rows = events.slice(0, 12).map((e) => {
-    if (e.kind === 'allday') return `<div class="ev"><span class="when">${label(e.d)} all day</span><span class="dot sm" style="background:#15171C"></span><span class="what">${esc(e.title)}</span></div>`;
-    if (e.kind === 'busy') return `<div class="ev busy"><span class="when">${label(e.d)} ${hm(e.s)}</span><span class="dot sm" style="background:#C4C8CF"></span><span class="what">Busy until ${hm(e.e)}</span></div>`;
-    const c = TIERS[e.task.tier];
-    if (e.kind === 'nofit') return `<div class="ev nofit"><span class="when">${label(e.d)} —</span><span class="dot sm" style="background:${c.dot}"></span><span class="what">${esc(e.task.title)} (no free slot${ui.calRange === 'today' ? ' today, try Next 5 workdays' : ''})</span></div>`;
-    return `<div class="ev"><span class="when">${label(e.d)} ${hm(e.s)}</span><span class="dot sm" style="background:${c.dot}"></span><span class="what">${esc(e.task.title)} · private</span></div>`;
-  }).join('');
   const imported = S.settings.calImportedAt ? ago(S.settings.calImportedAt) : '';
+  const d0 = today0().getTime();
+  const dayLabel = (ms) => { const d = new Date(ms); const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    return day === d0 ? 'Today' : day === d0 + DAY ? 'Tomorrow' : DAYS[d.getDay()] + ' ' + d.getDate(); };
+  const up = st === 'stale' ? { rows: [], nofit: [] } : upcomingBlocks();
+  let lastDay = '';
+  const list = up.rows.slice(0, 15).map((r) => {
+    const day = dayLabel(r.s); const head = day !== lastDay ? `<div class="ev-day">${day}</div>` : ''; lastDay = day;
+    const d = new Date(r.s);
+    return `${head}<div class="ev"><span class="when">${pad(d.getHours())}:${pad(d.getMinutes())}</span><span class="dot sm" style="background:${TIERS[r.task.tier].dot}"></span><span class="what">${esc(r.task.title)}</span></div>`;
+  }).join('');
+  const nofit = up.nofit.length ? `<p class="note-bad">${up.nofit.length} ${up.nofit.length === 1 ? 'task doesn’t' : 'tasks don’t'} fit in the next 5 workdays. Move some to Later or shorten the block length in Settings.</p>` : '';
+
+  // the manual .ics download (folded away)
+  const dl = st === 'stale' ? [] : buildEvents();
+  const dlRows = dl.filter((e) => e.kind !== 'busy').slice(0, 8).map((e) => {
+    const lab = (e.d.getTime() === d0 ? 'Today' : DAYS[e.d.getDay()]);
+    if (e.kind === 'allday') return `<div class="ev"><span class="when">${lab} all day</span><span class="dot sm" style="background:#15171C"></span><span class="what">${esc(e.title)}</span></div>`;
+    if (e.kind === 'nofit') return `<div class="ev nofit"><span class="when">${lab} —</span><span class="dot sm" style="background:${TIERS[e.task.tier].dot}"></span><span class="what">${esc(e.task.title)} (no free slot)</span></div>`;
+    return `<div class="ev"><span class="when">${lab} ${hm(e.s)}</span><span class="dot sm" style="background:${TIERS[e.task.tier].dot}"></span><span class="what">${esc(e.task.title)}</span></div>`;
+  }).join('');
+
   $('#calCard').innerHTML = `
-    <h3>Send to Outlook</h3>
-    <div class="mode-box">
-      <div class="top-line"><strong>Mode: ${smart ? 'Smart blocks' : 'Hybrid'}</strong><span class="muted small">${smart ? (st === 'stale' ? 'Calendar out of date' : 'Calendar read ' + imported) : 'Default · no access needed'}</span></div>
-      <p>${smart ? `Each task becomes a private ${S.settings.blockMin}-minute focus block (shown as free), fitted between your meetings. Stays on until you disconnect.`
-        : `One all-day summary per day, plus private focus blocks (shown as free) for red tasks only. Red blocks start at ${esc(S.settings.hybridStart)} because Fourfold can’t see your meetings.`}</p>
+    <h3>Calendar</h3>
+    ${st === 'stale' ? `<div class="alert-box" role="alert"><strong>Your meetings are out of date${imported ? ' (last read ' + imported + ')' : ''}.</strong>Planning is paused until you refresh them under “Your meetings” below. Fourfold won’t switch back to hybrid on its own.</div>` : ''}
+    ${paCardHTML()}
+    <div class="ev-list">
+      <strong class="small">${up.from === 'outlook' ? 'In your Outlook calendar' : 'Planned focus blocks'} · next 5 workdays</strong>
+      ${list || '<p class="muted small" style="margin:0">Nothing planned. Do now and Plan tasks show up here.</p>'}
+      ${up.rows.length > 15 ? `<span class="muted small">+ ${up.rows.length - 15} more</span>` : ''}
+      ${nofit}
+    </div>
+    <details class="more"${ui.showLink ? ' open' : ''}>
+      <summary>Your meetings <span class="muted small">${smart ? (st === 'stale' ? 'out of date' : 'read ' + imported) : 'not read yet'}</span></summary>
+      <p class="muted small">${smart ? 'Fourfold plans around the busy times from your calendar file. Refresh it about once a week.' : 'Import your Outlook calendar once a week so Fourfold can plan blocks around your meetings. Only busy times are kept, never titles.'}</p>
       <div class="row">
         <label class="btn small file-btn">${smart ? 'Refresh calendar file' : 'Import calendar file'}<input type="file" accept=".ics,text/calendar" data-act="cal-file" hidden></label>
         <button type="button" class="btn small" data-act="cal-link-toggle">Use published link</button>
-        ${!smart ? '<button type="button" class="btn small primary" data-act="ms-connect">Connect Outlook directly (needs IT)</button>' : ''}
-        ${smart ? '<button type="button" class="btn small ghost" data-act="cal-disconnect">Disconnect, back to hybrid</button>' : ''}
+        ${smart ? '<button type="button" class="btn small ghost" data-act="cal-disconnect">Forget my meetings</button>' : ''}
       </div>
-      ${ui.showLink ? `<div class="row"><input type="url" id="calLink" placeholder="webcal://… or https://….ics" aria-label="Published calendar link" style="flex:1 1 220px;width:auto"><button type="button" class="btn small primary" data-act="cal-link-go">Read</button></div>` : ''}
-    </div>
-    ${paCardHTML()}
-    ${L.ghToken ? feedCardHTML() : ''}
-    ${st === 'stale' ? `<div class="alert-box" role="alert"><strong>Your calendar is out of date${imported ? ' (last read ' + imported + ')' : ''}.</strong>Smart blocks are paused. Fourfold won’t switch back to hybrid on its own. Refresh the calendar file, or disconnect to use hybrid.</div>` : `
-    <div class="seg full" role="group" aria-label="Range">
-      <button type="button" data-act="cal-range" data-v="today" aria-pressed="${ui.calRange === 'today'}">Today</button>
-      <button type="button" data-act="cal-range" data-v="week" aria-pressed="${ui.calRange === 'week'}">Next 5 workdays</button>
-    </div>
-    <div style="display:flex;flex-direction:column;gap:8px">${rows || '<p class="muted small" style="margin:0">Nothing to schedule. Do now and Plan tasks show up here.</p>'}${events.length > 12 ? `<span class="muted small">+ ${events.length - 12} more</span>` : ''}</div>
-    <button type="button" class="btn primary" data-act="cal-export">Download for Outlook (.ics)</button>`}
+      ${ui.showLink ? `<div class="row"><input type="url" id="calLink" placeholder="webcal://… or https://….ics" aria-label="Published calendar link" style="flex:1 1 200px;width:auto;min-width:0"><button type="button" class="btn small primary" data-act="cal-link-go">Read</button></div>` : ''}
+    </details>
+    <details class="more">
+      <summary>Download a calendar file <span class="muted small">by hand</span></summary>
+      <div class="seg full" role="group" aria-label="Range">
+        <button type="button" data-act="cal-range" data-v="today" aria-pressed="${ui.calRange === 'today'}">Today</button>
+        <button type="button" data-act="cal-range" data-v="week" aria-pressed="${ui.calRange === 'week'}">Next 5 workdays</button>
+      </div>
+      <div class="ev-list">${dlRows || '<p class="muted small" style="margin:0">Nothing to download.</p>'}</div>
+      <button type="button" class="btn small primary" data-act="cal-export">Download (.ics)</button>
+    </details>
+    ${L.ghToken ? `<details class="more"><summary>Outlook feed <span class="muted small">separate calendars</span></summary>${feedCardHTML()}</details>` : ''}
+    <details class="more">
+      <summary>Connect Outlook directly <span class="muted small">needs IT</span></summary>
+      <p class="muted small">Fully automatic, but your company has to approve it. Set it up under Settings › Outlook direct connection.</p>
+      <button type="button" class="btn small" data-act="ms-connect">Connect Outlook</button>
+    </details>
     ${ui.calNote ? `<p class="${ui.calNoteBad ? 'note-bad' : 'note-ok'}">${esc(ui.calNote)}</p>` : ''}
-    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Events are private and shown as free, so they never block meetings. From your calendar, Fourfold keeps only busy times, never meeting titles.</p>`;
+    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Blocks are private and shown as free. From your calendar, Fourfold keeps only busy times, never titles.</p>`;
 }
 
 /* ---------- Outlook (Microsoft 365) via Microsoft Graph ---------- */
@@ -1074,8 +1110,7 @@ async function feedStop() {
 }
 function feedLinksHTML() {
   if (!L.ghGistId || !L.ghOwner) return '';
-  return TIER_KEYS.map((k) => `<div class="feed-link"><span class="dot" style="background:${TIERS[k].dot}"></span><code>${esc(feedUrl(k))}</code>
-    <button type="button" class="btn small" data-act="feed-copy" data-v="${k}">Copy</button></div>`).join('');
+  return `<div class="feed-links">` + TIER_KEYS.map((k) => `<button type="button" class="btn small" data-act="feed-copy" data-v="${k}" title="${esc(feedUrl(k))}"><span class="dot" style="background:${TIERS[k].dot}"></span>Copy ${TIERS[k].name} link</button>`).join('') + `</div>`;
 }
 function updateFeedStatus() {
   const el = $('#feedStatus'); if (!el) return;
@@ -1166,16 +1201,16 @@ async function paPublish(force) {
 }
 function paCardHTML() {
   if (!L.paOn) {
-    return `<div class="mode-box"><div class="top-line"><strong>Into your own Outlook calendar</strong><span class="muted small">Via Power Automate · no IT needed</span></div>
-      <p>Fourfold saves your planned focus blocks to a “${PA_FOLDER}” folder in your Google Drive. A Power Automate flow (set up once) puts them in your main calendar: free, private and coloured.</p>
+    return `<div class="mode-box"><strong>Put blocks in your Outlook calendar</strong>
+      <p>Saves your planned blocks to Google Drive; a Power Automate flow copies them into Outlook. No IT needed.</p>
       <div class="row"><button type="button" class="btn small primary" data-act="pa-on">Turn on</button></div></div>`;
   }
-  const st = L.paState === 'drive' ? `<p class="note-bad">Connect Google Drive (top button) so Fourfold can save the file.</p>` :
-    L.paState === 'error' ? `<p class="note-bad">${esc(L.paMsg)}</p>` :
-    `<p class="note-ok">${L.paState === 'syncing' ? 'Saving…' : 'File updated ' + (L.paLast ? ago(L.paLast) : '') + '. ' + esc(L.paMsg || '')} Your flow copies changes into Outlook within a few minutes.</p>`;
-  return `<div class="mode-box"><div class="top-line"><strong>Into your Outlook calendar · on</strong><span class="muted small">${S.meetings.length && calStatus() === 'connected' ? 'Fitted around your meetings' : 'Import your calendar to fit around meetings'}</span></div>
-    <p>Each Do now and Plan task gets a free, private focus block over the next 5 workdays, saved to Google Drive › ${PA_FOLDER} › ${PA_FILE}.</p>
-    <div class="row"><button type="button" class="btn small" data-act="pa-publish">Update now</button><button type="button" class="btn small ghost" data-act="pa-off">Turn off</button></div></div>${st}`;
+  const bad = L.paState === 'drive' || L.paState === 'error';
+  const msg = L.paState === 'drive' ? 'Connect Google Drive (top button) so Fourfold can save your blocks.' :
+    L.paState === 'error' ? L.paMsg : L.paState === 'syncing' ? 'Saving…' : `Saved ${L.paLast ? ago(L.paLast) : ''}. Outlook updates within the hour.`;
+  return `<div class="mode-box"><div class="top-line"><strong>Outlook via Power Automate · on</strong></div>
+    <p class="${bad ? 'note-bad' : ''}">${esc(msg)}</p>
+    <div class="row"><button type="button" class="btn small" data-act="pa-publish">Update now</button><button type="button" class="btn small ghost" data-act="pa-off">Turn off</button></div></div>`;
 }
 
 /* ---------- Google Drive sync ---------- */
