@@ -328,6 +328,12 @@ function renderQuadrants() {
       <p class="sub">Add a task above, or switch to Brain dump and paste rough notes. Where a task sits says when you’ll do it; its colour says who it’s for.</p>
       <div class="row"><button type="button" class="btn small" data-act="examples">Load example tasks</button><button type="button" class="btn small" data-act="open-settings">Set up sync</button></div></div>`;
   }
+  const exN = exampleCount();
+  if (exN) {
+    html += `<div class="card welcome" style="flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px">
+      <span class="small">You’re looking at <strong>${exN} example ${exN === 1 ? 'item' : 'items'}</strong>. Remove them when you’re ready to start for real.</span>
+      <button type="button" class="btn small primary" data-act="remove-examples">Remove example tasks</button></div>`;
+  }
   html += QUADS.map((q) => {
     const list = shown.filter((t) => t.q === q.id).sort(sorter);
     const open = list.filter((t) => !t.done).length;
@@ -959,6 +965,20 @@ function saveSettings() {
 }
 
 /* ---------- example data ---------- */
+const EXAMPLE_TITLES = ['Finalise Q4 board deck', 'Approve Acme renewal pricing', 'Unblock the onboarding email fix', 'Reply to Acme procurement questions',
+  'Draft 2027 cost-saving plan', 'Prep 1:1s with new hires', 'Finish leadership course module', 'Compile monthly expense report',
+  'Answer vendor security questionnaire', 'Book the team offsite venue', 'Tidy the shared drive', 'Read the newsletter backlog',
+  'Ask Marc for Q3 churn numbers', 'Call CEO about pricing tomorrow', 'Call CEO about pricing'];
+const isExample = (x) => !x.deleted && (x.example || EXAMPLE_TITLES.includes(x.title || x.text));
+function exampleCount() { return S.tasks.filter(isExample).length + S.inbox.filter(isExample).length; }
+function removeExamples() {
+  const t = now();
+  const hit = S.tasks.filter(isExample).concat(S.inbox.filter(isExample));
+  if (!hit.length) { showToast('No example tasks left.'); return; }
+  hit.forEach((x) => { x.deleted = true; x.updatedAt = t; });
+  showToast(`Removed ${hit.length} example ${hit.length === 1 ? 'item' : 'items'}.`, () => { const u = now(); hit.forEach((x) => { x.deleted = false; x.updatedAt = u; }); commit(); });
+  commit();
+}
 function loadExamples() {
   const d0 = today0(); const iso = (n) => toISO(addDays(d0, n));
   const t = now();
@@ -976,10 +996,10 @@ function loadExamples() {
     { title: 'Tidy the shared drive', tier: 'gray', tag: 'Admin', q: 'later' },
     { title: 'Read the newsletter backlog', tier: 'green', tag: 'You', q: 'later' }
   ];
-  ex.forEach((e) => S.tasks.push(newTask(e)));
-  S.inbox.push({ id: uid(), text: 'Ask Marc for Q3 churn numbers', at: t - 6 * 3600e3, updatedAt: t, deleted: false },
-    { id: uid(), text: 'Call CEO about pricing tomorrow', at: t - 6 * 3600e3, updatedAt: t, deleted: false });
-  showToast('Example tasks added. Delete them any time.');
+  ex.forEach((e) => S.tasks.push(newTask(Object.assign({ example: true }, e))));
+  S.inbox.push({ id: uid(), text: 'Ask Marc for Q3 churn numbers', at: t - 6 * 3600e3, updatedAt: t, deleted: false, example: true },
+    { id: uid(), text: 'Call CEO about pricing tomorrow', at: t - 6 * 3600e3, updatedAt: t, deleted: false, example: true });
+  showToast('Example tasks added. Remove them with one tap from the banner above the quadrants.');
   commit();
 }
 
@@ -1039,10 +1059,13 @@ document.addEventListener('click', async (ev) => {
       Object.assign(L, { gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, syncState: 'off', syncMsg: '' }); saveLocal();
       updateDriveStatus(); renderSyncChip(); break;
     case 'backup': downloadFile(`fourfold-backup-${ymd(today0())}.json`, JSON.stringify(S, null, 1), 'application/json'); break;
+    case 'remove-examples': removeExamples(); if ($('#settingsDlg').open) $('#settingsDlg').close(); break;
     case 'examples': loadExamples(); if ($('#settingsDlg').open) $('#settingsDlg').close(); break;
     case 'wipe':
-      if (confirm('Delete all tasks, inbox items and learning on this device? If Drive sync is on, disconnect it first or the data comes back from Drive.')) {
-        S = blank(); persist(); render(); $('#settingsDlg').close(); showToast('All data on this device deleted.');
+      if (confirm('Delete all tasks, inbox items and learning? If Drive sync is on, this also clears them on your other devices.')) {
+        const t = now();
+        S.tasks.concat(S.inbox, S.log).forEach((x) => { x.deleted = true; x.updatedAt = t; });
+        commit(); $('#settingsDlg').close(); showToast(L.gConnected ? 'All tasks deleted here and in your Drive copy.' : 'All data on this device deleted.');
       }
       break;
   }
