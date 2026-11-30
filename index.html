@@ -131,6 +131,20 @@
     </fieldset>
 
     <fieldset>
+      <legend>Outlook (work calendar)</legend>
+      <p class="muted small">Lets Fourfold read when you’re busy and keep private focus blocks in your calendar automatically. The README has the one-time setup. Sign-in stays on this device; connect it on one computer.</p>
+      <label>Application (client) ID<input name="msClientId" type="text" autocomplete="off" placeholder="1a2b3c4d-…"></label>
+      <label>Directory (tenant) ID<input name="msTenant" type="text" autocomplete="off" placeholder="From the same Overview page"></label>
+      <p class="muted small">Redirect URI to register (platform: Single-page application): <code id="msRedirect"></code></p>
+      <div class="row">
+        <button type="button" class="btn primary" data-act="ms-connect">Connect Outlook</button>
+        <button type="button" class="btn" data-act="ms-sync">Sync now</button>
+        <button type="button" class="btn ghost" data-act="ms-disconnect">Disconnect</button>
+      </div>
+      <p id="msStatus" class="muted small"></p>
+    </fieldset>
+
+    <fieldset>
       <legend>Claude (optional)</legend>
       <p class="muted small">Only used when you tap “Sort with Claude”: one request for the whole inbox. Your key stays on this device and is never synced.</p>
       <label>Anthropic API key<input name="apiKey" type="password" autocomplete="off" placeholder="sk-ant-…"></label>

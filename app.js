@@ -86,6 +86,7 @@ function normalise(d) {
     inbox: Array.isArray(d.inbox) ? d.inbox : [],
     log: Array.isArray(d.log) ? d.log : [],
     meetings: Array.isArray(d.meetings) ? d.meetings : [],
+    outlookBlocks: Array.isArray(d.outlookBlocks) ? d.outlookBlocks : [],
     settings: Object.assign(b.settings, d.settings || {})
   };
 }
@@ -93,10 +94,10 @@ function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'n
 function writeJSON(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch (e) { return false; } }
 
 let S = normalise(readJSON(DATA_KEY));
-let L = Object.assign({ apiKey: '', model: DEFAULT_MODEL, gClientId: '', gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, lastSync: 0, syncState: 'off', syncMsg: '' }, readJSON(LOCAL_KEY) || {});
+let L = Object.assign({ msClientId: '', msTenant: '', msConnected: false, outlookState: '', outlookMsg: '', outlookLast: 0, apiKey: '', model: DEFAULT_MODEL, gClientId: '', gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, lastSync: 0, syncState: 'off', syncMsg: '' }, readJSON(LOCAL_KEY) || {});
 const saveLocal = () => writeJSON(LOCAL_KEY, L);
 function persist() { writeJSON(DATA_KEY, S); }
-function commit() { persist(); scheduleSync(); render(); }
+function commit() { persist(); scheduleSync(); if (typeof scheduleOutlook === 'function') scheduleOutlook(); render(); }
 
 /* transient UI state */
 const ui = { mode: 'single', draftTier: 'auto', draftQ: 'auto', filter: 'all', deletingId: null, toast: null, calRange: 'today', calNote: '', calNoteBad: false, editingId: null, showLink: false, claudeBusy: false };
@@ -463,10 +464,10 @@ function calStatus() {
   if (!st.calImportedAt || now() - st.calImportedAt > CAL_STALE_DAYS * DAY) return 'stale';
   return 'connected';
 }
-function planDays() {
+function planDays(range = ui.calRange) {
   const d0 = today0();
   const days = [d0];
-  if (ui.calRange === 'week') { let d = d0; while (days.length < 5) { d = addDays(d, 1); if (d.getDay() !== 0 && d.getDay() !== 6) days.push(d); } }
+  if (range === 'week') { let d = d0; while (days.length < 5) { d = addDays(d, 1); if (d.getDay() !== 0 && d.getDay() !== 6) days.push(d); } }
   return days;
 }
 function assignTasks(days) {
@@ -491,9 +492,9 @@ function assignTasks(days) {
   });
   return slots;
 }
-function busyMinutes(day) {
+function busyMinutes(day, list = S.meetings) {
   const s = day.getTime(), e = addDays(day, 1).getTime();
-  return S.meetings.filter((m) => m.e > s && m.s < e)
+  return list.filter((m) => m.e > s && m.s < e)
     .map((m) => [Math.max(0, Math.round((m.s - s) / 6e4)), Math.min(1440, Math.round((m.e - s) / 6e4))])
     .sort((a, b) => a[0] - b[0]);
 }
@@ -727,7 +728,32 @@ async function importFromLink(url) {
   if (!res.ok) throw new Error('The link answered with error ' + res.status + '.');
   importCalendarText(await res.text(), 'link');
 }
+function renderOutlookCard() {
+  const blocks = (S.outlookBlocks || []).filter((b) => b.e > now()).slice(0, 12);
+  const d0 = today0().getTime();
+  const label = (ms) => { const d = new Date(ms); const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()); return (day.getTime() === d0 ? 'Today' : DAYS[d.getDay()]) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+  const rows = blocks.map((b) => { const t = getTask(b.taskId); const c = t ? TIERS[t.tier] : TIERS.gray;
+    return `<div class="ev"><span class="when">${label(b.s)}</span><span class="dot sm" style="background:${c.dot}"></span><span class="what">${esc(t ? t.title : 'Focus block')} · private</span></div>`; }).join('');
+  const here = L.msConnected;
+  const st = L.outlookState;
+  let status;
+  if (!here) status = `<p class="muted small" style="margin:0">Outlook is connected on another device. Blocks are kept up to date from there.</p>`;
+  else if (msNeedsSignIn() || st === 'signin') status = `<div class="alert-box" role="alert"><strong>Outlook needs you to sign in again.</strong>Microsoft asks for this about once a day. Nothing switches back to hybrid in the meantime.<button type="button" class="btn small" data-act="ms-connect">Reconnect Outlook</button></div>`;
+  else if (st === 'error') status = `<div class="alert-box" role="alert"><strong>Outlook sync problem.</strong>${esc(L.outlookMsg)}<button type="button" class="btn small" data-act="ms-sync">Try again</button></div>`;
+  else status = `<p class="note-ok">${st === 'syncing' ? 'Syncing with Outlook…' : 'Synced ' + (L.outlookLast ? ago(L.outlookLast) : '') + '. ' + esc(L.outlookMsg || '')}</p>`;
+  $('#calCard').innerHTML = `
+    <h3>Outlook</h3>
+    <div class="mode-box">
+      <div class="top-line"><strong>Mode: Smart blocks · automatic</strong><span class="muted small">Work calendar connected</span></div>
+      <p>Fourfold reads when you’re busy and keeps a private ${S.settings.blockMin}-minute focus block in your calendar for each Do now and Plan task, over the next 5 workdays. Done or removed tasks free their block. Blocks already in your calendar stay put unless a meeting lands on them.</p>
+      <div class="row">${here ? `<button type="button" class="btn small primary" data-act="ms-sync">Sync now</button><button type="button" class="btn small ghost" data-act="ms-disconnect">Disconnect Outlook</button>` : ''}</div>
+    </div>
+    ${status}
+    <div style="display:flex;flex-direction:column;gap:8px"><strong class="small">Upcoming focus blocks</strong>${rows || '<p class="muted small" style="margin:0">No upcoming blocks yet.</p>'}</div>
+    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Blocks are private, so colleagues see only “busy”. Fourfold reads only start and end times of your meetings, never titles or attendees.</p>`;
+}
 function renderCalendar() {
+  if (S.settings.calSource === 'outlook' && S.settings.calMode === 'smart') { renderOutlookCard(); return; }
   const st = calStatus();
   const smart = S.settings.calMode === 'smart';
   const events = st === 'stale' ? [] : buildEvents();
@@ -750,6 +776,7 @@ function renderCalendar() {
       <div class="row">
         <label class="btn small file-btn">${smart ? 'Refresh calendar file' : 'Import calendar file'}<input type="file" accept=".ics,text/calendar" data-act="cal-file" hidden></label>
         <button type="button" class="btn small" data-act="cal-link-toggle">Use published link</button>
+        ${!smart ? '<button type="button" class="btn small primary" data-act="ms-connect">Connect Outlook (automatic)</button>' : ''}
         ${smart ? '<button type="button" class="btn small ghost" data-act="cal-disconnect">Disconnect, back to hybrid</button>' : ''}
       </div>
       ${ui.showLink ? `<div class="row"><input type="url" id="calLink" placeholder="webcal://… or https://….ics" aria-label="Published calendar link" style="flex:1 1 220px;width:auto"><button type="button" class="btn small primary" data-act="cal-link-go">Read</button></div>` : ''}
@@ -763,6 +790,187 @@ function renderCalendar() {
     <button type="button" class="btn primary" data-act="cal-export">Download for Outlook (.ics)</button>`}
     ${ui.calNote ? `<p class="${ui.calNoteBad ? 'note-bad' : 'note-ok'}">${esc(ui.calNote)}</p>` : ''}
     <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Every event is marked private, so colleagues see only “busy”. From your calendar, Fourfold keeps only busy times, never meeting titles.</p>`;
+}
+
+/* ---------- Outlook (Microsoft 365) via Microsoft Graph ---------- */
+/* Sign-in uses the standard OAuth "authorization code + PKCE" flow for single-page apps.
+   Tokens stay on this device. Only busy times and Fourfold's own block times are stored/synced. */
+const MS_SCOPE = 'offline_access openid Calendars.ReadWrite';
+const MS_PROP = 'String {7c1d3b52-8f0e-4b8a-9d6a-2f4e5c1a9b37} Name FourfoldTaskId';
+const msAuthBase = () => 'https://login.microsoftonline.com/' + encodeURIComponent(L.msTenant || 'organizations') + '/oauth2/v2.0';
+const msRedirectUri = () => location.origin + location.pathname.replace(/index\.html$/, '');
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function randStr(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return b64url(a).slice(0, n); }
+function msFriendly(desc) {
+  const d = String(desc || '');
+  if (/AADSTS65001|AADSTS90094|consent|approval|admin/i.test(d)) return 'Your company needs to approve Fourfold before it can use your calendar. Ask IT to “grant admin consent” for the app registration “Fourfold” (permission: Calendars.ReadWrite).';
+  if (/AADSTS50194/.test(d)) return 'Add your Directory (tenant) ID in Settings, then connect again.';
+  if (/AADSTS9002326|Single-Page Application/i.test(d)) return 'In the Microsoft app registration, the redirect URI must be under the platform “Single-page application”, not “Web”.';
+  if (/AADSTS50011|redirect/i.test(d)) return 'The redirect URI doesn’t match. In the app registration, add exactly: ' + msRedirectUri();
+  if (/AADSTS700016|AADSTS90002|not found/i.test(d)) return 'Microsoft doesn’t recognise that Application (client) ID or tenant ID. Copy both again from the app’s Overview page.';
+  if (/AADSTS700084|AADSTS70008|expired/i.test(d)) return 'Your Outlook sign-in expired. Tap “Connect Outlook” to sign in again.';
+  return d.split(/\r?\n/)[0].slice(0, 220) || 'Outlook sign-in did not finish.';
+}
+async function msConnect() {
+  if (!/^[0-9a-f-]{36}$/i.test(L.msClientId || '')) throw new Error('Paste the Application (client) ID first. It looks like 1a2b3c4d-…-…');
+  if (!crypto.subtle) throw new Error('Open Fourfold from its https:// address to connect Outlook.');
+  const verifier = randStr(64), state = randStr(24);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  L.msVerifier = verifier; L.msState = state; saveLocal();
+  const q = new URLSearchParams({ client_id: L.msClientId, response_type: 'code', redirect_uri: msRedirectUri(), response_mode: 'query', scope: MS_SCOPE, state, code_challenge: challenge, code_challenge_method: 'S256', prompt: 'select_account' });
+  location.href = msAuthBase() + '/authorize?' + q.toString();
+}
+async function msTokenRequest(params) {
+  const r = await fetch(msAuthBase() + '/token', { method: 'POST', body: new URLSearchParams(Object.assign({ client_id: L.msClientId, scope: MS_SCOPE }, params)) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.access_token) throw new Error(msFriendly(j.error_description || j.error || ('error ' + r.status)));
+  L.msAccess = j.access_token; L.msAccessExp = now() + (Number(j.expires_in) || 3600) * 1000;
+  if (j.refresh_token) { L.msRefresh = j.refresh_token; if (!params.refresh_token) L.msRefreshExp = now() + (Number(j.refresh_token_expires_in) || 86400) * 1000; }
+  L.msConnected = true; saveLocal();
+}
+async function msHandleRedirect() {
+  const p = new URLSearchParams(location.search);
+  if (!p.has('code') && !p.has('error')) return false;
+  history.replaceState(null, '', msRedirectUri());
+  if (p.get('error')) { L.outlookState = 'error'; L.outlookMsg = msFriendly(p.get('error_description') || p.get('error')); saveLocal(); return true; }
+  if (!L.msState || p.get('state') !== L.msState) { L.outlookState = 'error'; L.outlookMsg = 'Outlook sign-in could not be matched to this device. Try connecting again.'; saveLocal(); return true; }
+  try {
+    await msTokenRequest({ grant_type: 'authorization_code', code: p.get('code'), redirect_uri: msRedirectUri(), code_verifier: L.msVerifier });
+    L.msVerifier = null; L.msState = null; L.outlookState = 'ok'; L.outlookMsg = ''; saveLocal();
+    setTab('calendar');
+  } catch (e) { L.outlookState = 'error'; L.outlookMsg = e.message; saveLocal(); }
+  return true;
+}
+async function msToken() {
+  if (L.msAccess && L.msAccessExp > now() + 60e3) return L.msAccess;
+  if (L.msRefresh && (L.msRefreshExp || 0) > now() + 60e3) {
+    try { await msTokenRequest({ grant_type: 'refresh_token', refresh_token: L.msRefresh }); return L.msAccess; }
+    catch (e) { L.msRefresh = null; saveLocal(); }
+  }
+  throw new Error('signin');
+}
+const msNeedsSignIn = () => L.msConnected && !(L.msAccess && L.msAccessExp > now() + 60e3) && !(L.msRefresh && (L.msRefreshExp || 0) > now() + 60e3);
+async function graph(path, opts = {}) {
+  const tok = await msToken();
+  const r = await fetch(path.startsWith('http') ? path : 'https://graph.microsoft.com/v1.0' + path, Object.assign({}, opts, {
+    headers: Object.assign({ Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' }, opts.headers || {})
+  }));
+  if (r.status === 401) { L.msAccess = null; saveLocal(); throw new Error('signin'); }
+  if (r.status === 404 && opts.method === 'DELETE') return null;
+  if (r.status === 429 || r.status === 503) throw new Error('Outlook is busy right now. Fourfold will try again shortly.');
+  if (!r.ok) { const j = await r.json().catch(() => ({})); const m = (j.error && j.error.message) || ('Outlook error ' + r.status); throw new Error(r.status === 403 ? msFriendly(m + ' consent') : m); }
+  return r.status === 204 ? null : r.json();
+}
+const msParse = (dt) => Date.parse(String(dt).slice(0, 19) + 'Z');
+async function msFetchWindow(ws, we) {
+  const exp = encodeURIComponent(`singleValueExtendedProperties($filter=id eq '${MS_PROP}')`);
+  let url = `/me/calendarView?startDateTime=${new Date(ws).toISOString()}&endDateTime=${new Date(we).toISOString()}&$select=start,end,showAs,isAllDay,isCancelled,subject&$top=200&$expand=${exp}`;
+  const all = [];
+  for (let i = 0; url && i < 20; i++) {
+    const j = await graph(url, { headers: { Prefer: 'outlook.timezone="UTC"' } });
+    (j.value || []).forEach((e) => all.push(e));
+    url = j['@odata.nextLink'] || null;
+  }
+  return all;
+}
+function fitDay(day, tasks, busy) {
+  const st = S.settings;
+  const block = Math.max(15, +st.blockMin || 45);
+  const endDay = hmToMin(st.workEnd, 1050);
+  let cursor = hmToMin(st.workStart, 510);
+  if (day.getTime() === today0().getTime()) { const n = new Date(); cursor = Math.max(cursor, Math.ceil((n.getHours() * 60 + n.getMinutes()) / 15) * 15); }
+  const placed = [], left = [];
+  tasks.forEach((t) => {
+    let ok = false;
+    while (cursor + block <= endDay) {
+      const clash = busy.find((b) => cursor < b[1] && cursor + block > b[0]);
+      if (clash) { cursor = clash[1]; continue; }
+      placed.push({ task: t, s: cursor, e: cursor + block }); cursor += block + 15; ok = true; break;
+    }
+    if (!ok) left.push(t);
+  });
+  return { placed, left };
+}
+const minToDate = (day, min) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, min);
+const graphTime = (d) => ({ dateTime: d.toISOString().slice(0, 19), timeZone: 'UTC' });
+const blockSubject = (t) => `[${TIERS[t.tier].name}] ${t.title}`;
+let outlookBusy = false, outlookAgain = false, outlookTimer = null;
+function scheduleOutlook(delay = 15000) {
+  if (!L.msConnected) return;
+  clearTimeout(outlookTimer); outlookTimer = setTimeout(outlookSync, delay);
+}
+async function outlookSync() {
+  if (!L.msConnected) return;
+  if (msNeedsSignIn()) { L.outlookState = 'signin'; saveLocal(); renderCalendar(); return; }
+  if (outlookBusy) { outlookAgain = true; return; }
+  outlookBusy = true; L.outlookState = 'syncing'; renderCalendar();
+  try {
+    const d0 = today0(), tnow = now();
+    const ws = d0.getTime(), we = addDays(d0, 8).getTime();
+    const evs = await msFetchWindow(ws, we);
+    const mine = [], others = [];
+    evs.forEach((e) => {
+      const prop = (e.singleValueExtendedProperties || [])[0];
+      const s = msParse(e.start.dateTime), en = msParse(e.end.dateTime);
+      if (prop && prop.value) mine.push({ id: e.id, taskId: prop.value, s, e: en, subject: e.subject });
+      else if (!e.isCancelled && !e.isAllDay && e.showAs !== 'free' && e.showAs !== 'workingElsewhere') others.push({ s, e: en });
+    });
+    const open = new Map(live(S.tasks).filter((t) => !t.done).map((t) => [t.id, t]));
+    const slots = assignTasks(planDays('week'));
+    const planned = new Set(); slots.forEach((sl) => sl.tasks.forEach((t) => planned.add(t.id)));
+    const keep = new Map(), hadToday = new Set(), dels = [], patches = [];
+    mine.sort((a, b) => a.s - b.s).forEach((ev) => {
+      if (ev.e <= tnow) { if (ev.s >= ws) hadToday.add(ev.taskId); return; }      // past blocks stay as a record
+      const t = open.get(ev.taskId);
+      const clash = ev.s > tnow && others.some((m) => ev.s < m.e && ev.e > m.s);
+      if (!t || !planned.has(t.id) || keep.has(t.id) || clash) { dels.push(ev); return; }
+      keep.set(t.id, ev);
+      if (ev.subject !== blockSubject(t)) patches.push({ ev, subject: blockSubject(t) });
+    });
+    const busyAll = others.concat(Array.from(keep.values()).map((k) => ({ s: k.s, e: k.e })));
+    const creates = [];
+    let carry = [];
+    slots.forEach((sl, si) => {
+      const todo = carry.concat(sl.tasks.filter((t) => !keep.has(t.id) && !(hadToday.has(t.id) && si === 0)));
+      const r = fitDay(sl.d, todo, busyMinutes(sl.d, busyAll));
+      r.placed.forEach((p) => creates.push({ task: p.task, start: minToDate(sl.d, p.s), end: minToDate(sl.d, p.e) }));
+      carry = r.left;
+    });
+    for (const ev of dels) await graph('/me/events/' + encodeURIComponent(ev.id), { method: 'DELETE' });
+    for (const p of patches) await graph('/me/events/' + encodeURIComponent(p.ev.id), { method: 'PATCH', body: JSON.stringify({ subject: p.subject }) });
+    const made = [];
+    for (const c of creates) {
+      const t = c.task;
+      const ev = await graph('/me/events', { method: 'POST', body: JSON.stringify({
+        subject: blockSubject(t),
+        body: { contentType: 'text', content: `Focus block planned by Fourfold · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || TIERS[t.tier].short}` },
+        start: graphTime(c.start), end: graphTime(c.end),
+        sensitivity: 'private', showAs: 'busy', isReminderOn: false,
+        singleValueExtendedProperties: [{ id: MS_PROP, value: t.id }]
+      }) });
+      made.push({ taskId: t.id, s: c.start.getTime(), e: c.end.getTime() });
+    }
+    S.meetings = others.map((m) => ({ s: m.s, e: m.e }));
+    S.outlookBlocks = Array.from(keep.values()).map((k) => ({ taskId: k.taskId, s: k.s, e: k.e })).concat(made).sort((a, b) => a.s - b.s);
+    Object.assign(S.settings, { calMode: 'smart', calImportedAt: now(), calSource: 'outlook', updatedAt: now() });
+    L.outlookState = 'ok'; L.outlookLast = now();
+    L.outlookMsg = (creates.length || dels.length || patches.length) ? `Last sync: ${creates.length} added, ${dels.length} removed, ${patches.length} renamed.` : 'Last sync: no changes needed.';
+    saveLocal(); persist(); scheduleSync(); render();
+  } catch (e) {
+    L.outlookState = e.message === 'signin' ? 'signin' : 'error';
+    L.outlookMsg = e.message === 'signin' ? '' : e.message; saveLocal();
+  } finally {
+    outlookBusy = false; renderCalendar(); updateOutlookStatus();
+    if (outlookAgain) { outlookAgain = false; scheduleOutlook(3000); }
+  }
+}
+function updateOutlookStatus() {
+  const el = $('#msStatus'); if (!el) return;
+  const ru = $('#msRedirect'); if (ru) ru.textContent = msRedirectUri();
+  el.textContent = !L.msConnected ? 'Not connected.' :
+    L.outlookState === 'error' ? 'Problem: ' + L.outlookMsg :
+    msNeedsSignIn() ? 'Connected, but Microsoft needs you to sign in again (about once a day).' :
+    'Connected. ' + (L.outlookLast ? 'Synced ' + ago(L.outlookLast) + '. ' : '') + (L.outlookMsg || '');
 }
 
 /* ---------- Google Drive sync ---------- */
@@ -834,6 +1042,7 @@ function mergeData(a, b) {
   const newer = (b.settings.updatedAt || 0) > (a.settings.updatedAt || 0) ? b : a;
   out.settings = Object.assign(out.settings, newer.settings);
   out.meetings = newer.meetings;
+  out.outlookBlocks = newer.outlookBlocks;
   return out;
 }
 function prune(d) {
@@ -950,13 +1159,15 @@ function saveEditor() {
 }
 function openSettings() {
   const f = $('#settingsForm');
+  f.msClientId.value = L.msClientId || ''; f.msTenant.value = L.msTenant || '';
   f.gClientId.value = L.gClientId || ''; f.apiKey.value = L.apiKey || ''; f.model.value = L.model || DEFAULT_MODEL;
   f.workStart.value = S.settings.workStart; f.workEnd.value = S.settings.workEnd; f.blockMin.value = S.settings.blockMin; f.hybridStart.value = S.settings.hybridStart;
-  updateDriveStatus();
+  updateDriveStatus(); updateOutlookStatus();
   $('#settingsDlg').showModal();
 }
 function saveSettings() {
   const f = $('#settingsForm');
+  L.msClientId = f.msClientId.value.trim(); L.msTenant = f.msTenant.value.trim();
   L.gClientId = f.gClientId.value.replace(/\s+/g, ''); L.apiKey = f.apiKey.value.trim(); L.model = f.model.value.trim() || DEFAULT_MODEL; saveLocal();
   const st = S.settings;
   const next = { workStart: f.workStart.value || '08:30', workEnd: f.workEnd.value || '17:30', blockMin: Math.min(180, Math.max(15, +f.blockMin.value || 45)), hybridStart: f.hybridStart.value || '08:00' };
@@ -1045,6 +1256,22 @@ document.addEventListener('click', async (ev) => {
       S.meetings = []; Object.assign(S.settings, { calMode: 'hybrid', calImportedAt: null, calSource: '', updatedAt: now() });
       ui.calNote = 'Back to hybrid. Your meeting times were removed from Fourfold.'; ui.calNoteBad = false; commit(); break;
     case 'tab': setTab(v); break;
+    case 'ms-connect': {
+      const f = $('#settingsForm');
+      if ($('#settingsDlg').open) { L.msClientId = f.msClientId.value.trim(); L.msTenant = f.msTenant.value.trim(); saveLocal(); }
+      if (!L.msClientId) { openSettings(); showToast('Paste your Microsoft Application (client) ID first.'); $('#settingsForm').msClientId.focus(); break; }
+      try { await msConnect(); } catch (e) { showToast(e.message); }
+      break;
+    }
+    case 'ms-sync': await outlookSync(); break;
+    case 'ms-disconnect':
+      if (confirm('Disconnect Outlook? Blocks already in your calendar stay there; Fourfold just stops updating them.')) {
+        Object.assign(L, { msConnected: false, msAccess: null, msAccessExp: 0, msRefresh: null, msRefreshExp: 0, outlookState: '', outlookMsg: '' }); saveLocal();
+        S.meetings = []; S.outlookBlocks = [];
+        Object.assign(S.settings, { calMode: 'hybrid', calImportedAt: null, calSource: '', updatedAt: now() });
+        commit(); updateOutlookStatus();
+      }
+      break;
     case 'open-settings': openSettings(); break;
     case 'settings-cancel': $('#settingsDlg').close(); break;
     case 'sync-chip': if (L.gConnected && !driveToken()) { try { await driveSignIn(); await syncNow(); } catch (e) { showToast(e.message); } } else if (L.gConnected) { syncNow(); } else openSettings(); break;
@@ -1118,9 +1345,11 @@ function tick() {
 }
 renderAddCard();
 tick();
+msHandleRedirect().then((handled) => { if (L.msConnected) outlookSync(); else if (handled) render(); });
+setInterval(() => { if (document.visibilityState === 'visible' && L.msConnected && !msNeedsSignIn()) outlookSync(); }, 15 * 60e3);
 setInterval(tick, 10 * 60e3);
 setInterval(() => { if (document.visibilityState === 'visible' && L.gConnected && driveToken()) syncNow(); }, 90e3);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tick(); if (L.gConnected && driveToken()) syncNow(); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tick(); if (L.gConnected && driveToken()) syncNow(); if (L.msConnected && !msNeedsSignIn()) scheduleOutlook(2000); } });
 window.addEventListener('storage', (e) => { if (e.key === DATA_KEY) { S = normalise(readJSON(DATA_KEY)); render(); } });
 if (L.gConnected && driveToken()) syncNow();
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});

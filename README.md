@@ -63,11 +63,33 @@ Fourfold uses the narrow `drive.file` permission, so it can only see the one fil
 
 Sync merges task by task, so edits on your phone and laptop combine rather than overwrite each other. Google sign-ins last about an hour. When yours expires, the sync button says **Tap to reconnect Drive**, and one tap fixes it.
 
-## 4. Optional: Claude sorting
+## 4. Optional: connect Outlook automatically (work account)
+
+This lets Fourfold read when you're busy and keep **private focus blocks** in your work calendar by itself, with no files to download.
+
+1. Sign in to the **Microsoft Entra admin center** (entra.microsoft.com) with your work account, then go to **App registrations** › **New registration**.
+2. Fill in the form:
+   - **Name:** Fourfold
+   - **Supported account types:** *Accounts in this organizational directory only*
+   - **Redirect URI:** platform **Single-page application (SPA)**, address `https://joisu01.github.io/fourfold/` (with the slash at the end)
+   - Click **Register**.
+3. On the app's **Overview** page, copy the **Application (client) ID** and the **Directory (tenant) ID**.
+4. Go to **API permissions** › **Add a permission** › **Microsoft Graph** › **Delegated permissions**, tick **Calendars.ReadWrite**, then click **Add permissions**.
+5. In Fourfold on your computer, open **Settings**, paste both IDs under **Outlook**, and click **Connect Outlook**.
+
+**If the company blocks it:** you may see "Need admin approval", or be unable to create the registration at all. In that case, ask IT to register the app or "grant admin consent" for Calendars.ReadWrite.
+
+**How it behaves once connected:**
+- Fourfold syncs when you open it, a few seconds after you change tasks, and every 15 minutes while it's open.
+- Blocks already in your calendar stay where they are. They only move or disappear when a meeting lands on them, or when the task is done or removed.
+- Microsoft asks you to sign in again about once a day. One tap does it.
+- Connecting on one computer is enough. Your phone shows the same blocks through Drive sync.
+
+## 5. Optional: Claude sorting
 
 Get an API key from console.anthropic.com and paste it into **Settings**. The key stays on that device and is never synced.
 
-## 5. Outlook
+## 6. Outlook without connecting (files)
 
 - **Sending tasks to Outlook:** tap **Download for Outlook (.ics)** and open the file. Outlook adds the events. Sending a newer file should update those events rather than add copies.
 - **Getting your meetings in (for smart blocks):** export your calendar as a `.ics` file and use **Import calendar file**.
