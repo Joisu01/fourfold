@@ -20,7 +20,7 @@ It's a plain web app (HTML, CSS and JavaScript) with no server and no build step
 - **Colours panel:** shows how many open tasks each colour has, and doubles as the filter.
 - **Waiting on:** lists delegated tasks. Each can have a follow-up date, which is optional and suggests one week out. Overdue follow-ups turn red.
 - **Red alert:** a red task with no update for 3 days is flagged, with a "Still on it" button to clear the flag.
-- **Send to Outlook:** downloads a `.ics` file. Every event is marked **private**, so colleagues only see "busy".
+- **Send to Outlook:** downloads a `.ics` file. Every event is marked **private** and shown as **free**, coloured with Outlook categories (Fourfold Red, Blue, Green, Grey).
   - **Hybrid** (the default, needs no access): one all-day summary per day, plus private blocks for red tasks.
   - **Smart blocks** (once you import your calendar): each task becomes a private focus block, fitted between your meetings. It stays on until you disconnect. If your calendar file gets older than 8 days, Fourfold warns you instead of quietly switching back.
 - **Sync** through Google Drive, a backup download, and offline use.
@@ -65,7 +65,7 @@ Sync merges task by task, so edits on your phone and laptop combine rather than 
 
 ## 4. Optional: connect Outlook automatically (work account)
 
-This lets Fourfold read when you're busy and keep **private focus blocks** in your work calendar by itself, with no files to download.
+This lets Fourfold read when you're busy and keep **private focus blocks**, shown as free and coloured per Fourfold colour, in your work calendar by itself, with no files to download.
 
 1. Sign in to the **Microsoft Entra admin center** (entra.microsoft.com) with your work account, then go to **App registrations** › **New registration**.
 2. Fill in the form:
@@ -74,10 +74,10 @@ This lets Fourfold read when you're busy and keep **private focus blocks** in yo
    - **Redirect URI:** platform **Single-page application (SPA)**, address `https://joisu01.github.io/fourfold/` (with the slash at the end)
    - Click **Register**.
 3. On the app's **Overview** page, copy the **Application (client) ID** and the **Directory (tenant) ID**.
-4. Go to **API permissions** › **Add a permission** › **Microsoft Graph** › **Delegated permissions**, tick **Calendars.ReadWrite**, then click **Add permissions**.
+4. Go to **API permissions** › **Add a permission** › **Microsoft Graph** › **Delegated permissions**, tick **Calendars.ReadWrite** and **MailboxSettings.ReadWrite** (lets Fourfold create its colour categories), then click **Add permissions**.
 5. In Fourfold on your computer, open **Settings**, paste both IDs under **Outlook**, and click **Connect Outlook**.
 
-**If the company blocks it:** you may see "Need admin approval", or be unable to create the registration at all. In that case, ask IT to register the app or "grant admin consent" for Calendars.ReadWrite.
+**If the company blocks it:** you may see "Need admin approval", or be unable to create the registration at all. In that case, ask IT to register the app or "grant admin consent" for Calendars.ReadWrite and MailboxSettings.ReadWrite.
 
 **How it behaves once connected:**
 - Fourfold syncs when you open it, a few seconds after you change tasks, and every 15 minutes while it's open.

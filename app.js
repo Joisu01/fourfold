@@ -565,7 +565,7 @@ function buildICS(events) {
         'DTSTART:' + stamp(e.d, e.s), 'DTEND:' + stamp(e.d, e.e),
         'SUMMARY:' + icsEsc(`[${TIERS[t.tier].name}] ${t.title}`),
         'DESCRIPTION:' + icsEsc(`Fourfold focus block · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || TIERS[t.tier].short}`),
-        'CLASS:PRIVATE', 'TRANSP:OPAQUE', 'X-MICROSOFT-CDO-BUSYSTATUS:BUSY', 'END:VEVENT');
+        'CATEGORIES:' + icsEsc(MS_CATS[t.tier].name), 'CLASS:PRIVATE', 'TRANSP:TRANSPARENT', 'X-MICROSOFT-CDO-BUSYSTATUS:FREE', 'END:VEVENT');
     }
   });
   lines.push('END:VCALENDAR');
@@ -745,12 +745,12 @@ function renderOutlookCard() {
     <h3>Outlook</h3>
     <div class="mode-box">
       <div class="top-line"><strong>Mode: Smart blocks · automatic</strong><span class="muted small">Work calendar connected</span></div>
-      <p>Fourfold reads when you’re busy and keeps a private ${S.settings.blockMin}-minute focus block in your calendar for each Do now and Plan task, over the next 5 workdays. Done or removed tasks free their block. Blocks already in your calendar stay put unless a meeting lands on them.</p>
+      <p>Fourfold reads when you’re busy and keeps a private ${S.settings.blockMin}-minute focus block, shown as free and coloured by Fourfold colour, in your calendar for each Do now and Plan task, over the next 5 workdays. Done or removed tasks free their block. Blocks already in your calendar stay put unless a meeting lands on them.</p>
       <div class="row">${here ? `<button type="button" class="btn small primary" data-act="ms-sync">Sync now</button><button type="button" class="btn small ghost" data-act="ms-disconnect">Disconnect Outlook</button>` : ''}</div>
     </div>
     ${status}
     <div style="display:flex;flex-direction:column;gap:8px"><strong class="small">Upcoming focus blocks</strong>${rows || '<p class="muted small" style="margin:0">No upcoming blocks yet.</p>'}</div>
-    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Blocks are private, so colleagues see only “busy”. Fourfold reads only start and end times of your meetings, never titles or attendees.</p>`;
+    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Blocks are private and shown as free, so they never block meetings and colleagues can’t see what they are. Fourfold reads only start and end times of your meetings, never titles or attendees.</p>`;
 }
 function renderCalendar() {
   if (S.settings.calSource === 'outlook' && S.settings.calMode === 'smart') { renderOutlookCard(); return; }
@@ -771,8 +771,8 @@ function renderCalendar() {
     <h3>Send to Outlook</h3>
     <div class="mode-box">
       <div class="top-line"><strong>Mode: ${smart ? 'Smart blocks' : 'Hybrid'}</strong><span class="muted small">${smart ? (st === 'stale' ? 'Calendar out of date' : 'Calendar read ' + imported) : 'Default · no access needed'}</span></div>
-      <p>${smart ? `Each task becomes a private ${S.settings.blockMin}-minute focus block, fitted between your meetings. Stays on until you disconnect.`
-        : `One all-day summary per day, plus private focus blocks for red tasks only. Red blocks start at ${esc(S.settings.hybridStart)} because Fourfold can’t see your meetings.`}</p>
+      <p>${smart ? `Each task becomes a private ${S.settings.blockMin}-minute focus block (shown as free), fitted between your meetings. Stays on until you disconnect.`
+        : `One all-day summary per day, plus private focus blocks (shown as free) for red tasks only. Red blocks start at ${esc(S.settings.hybridStart)} because Fourfold can’t see your meetings.`}</p>
       <div class="row">
         <label class="btn small file-btn">${smart ? 'Refresh calendar file' : 'Import calendar file'}<input type="file" accept=".ics,text/calendar" data-act="cal-file" hidden></label>
         <button type="button" class="btn small" data-act="cal-link-toggle">Use published link</button>
@@ -789,13 +789,14 @@ function renderCalendar() {
     <div style="display:flex;flex-direction:column;gap:8px">${rows || '<p class="muted small" style="margin:0">Nothing to schedule. Do now and Plan tasks show up here.</p>'}${events.length > 12 ? `<span class="muted small">+ ${events.length - 12} more</span>` : ''}</div>
     <button type="button" class="btn primary" data-act="cal-export">Download for Outlook (.ics)</button>`}
     ${ui.calNote ? `<p class="${ui.calNoteBad ? 'note-bad' : 'note-ok'}">${esc(ui.calNote)}</p>` : ''}
-    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Every event is marked private, so colleagues see only “busy”. From your calendar, Fourfold keeps only busy times, never meeting titles.</p>`;
+    <p class="privacy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none;margin-top:1px"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Events are private and shown as free, so they never block meetings. From your calendar, Fourfold keeps only busy times, never meeting titles.</p>`;
 }
 
 /* ---------- Outlook (Microsoft 365) via Microsoft Graph ---------- */
 /* Sign-in uses the standard OAuth "authorization code + PKCE" flow for single-page apps.
    Tokens stay on this device. Only busy times and Fourfold's own block times are stored/synced. */
-const MS_SCOPE = 'offline_access openid Calendars.ReadWrite';
+const MS_SCOPE = 'offline_access openid Calendars.ReadWrite MailboxSettings.ReadWrite';
+const MS_CATS = { red: { name: 'Fourfold Red', color: 'preset0' }, blue: { name: 'Fourfold Blue', color: 'preset7' }, green: { name: 'Fourfold Green', color: 'preset4' }, gray: { name: 'Fourfold Grey', color: 'preset12' } };
 const MS_PROP = 'String {7c1d3b52-8f0e-4b8a-9d6a-2f4e5c1a9b37} Name FourfoldTaskId';
 const msAuthBase = () => 'https://login.microsoftonline.com/' + encodeURIComponent(L.msTenant || 'organizations') + '/oauth2/v2.0';
 const msRedirectUri = () => location.origin + location.pathname.replace(/index\.html$/, '');
@@ -803,7 +804,7 @@ const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replac
 function randStr(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return b64url(a).slice(0, n); }
 function msFriendly(desc) {
   const d = String(desc || '');
-  if (/AADSTS65001|AADSTS90094|consent|approval|admin/i.test(d)) return 'Your company needs to approve Fourfold before it can use your calendar. Ask IT to “grant admin consent” for the app registration “Fourfold” (permission: Calendars.ReadWrite).';
+  if (/AADSTS65001|AADSTS90094|consent|approval|admin/i.test(d)) return 'Your company needs to approve Fourfold before it can use your calendar. Ask IT to “grant admin consent” for the app registration “Fourfold” (permissions: Calendars.ReadWrite and MailboxSettings.ReadWrite).';
   if (/AADSTS50194/.test(d)) return 'Add your Directory (tenant) ID in Settings, then connect again.';
   if (/AADSTS9002326|Single-Page Application/i.test(d)) return 'In the Microsoft app registration, the redirect URI must be under the platform “Single-page application”, not “Web”.';
   if (/AADSTS50011|redirect/i.test(d)) return 'The redirect URI doesn’t match. In the app registration, add exactly: ' + msRedirectUri();
@@ -861,10 +862,22 @@ async function graph(path, opts = {}) {
   if (!r.ok) { const j = await r.json().catch(() => ({})); const m = (j.error && j.error.message) || ('Outlook error ' + r.status); throw new Error(r.status === 403 ? msFriendly(m + ' consent') : m); }
   return r.status === 204 ? null : r.json();
 }
+async function msEnsureCategories() {
+  if (L.msCatsOk) return;
+  try {
+    const j = await graph('/me/outlook/masterCategories');
+    const have = new Set((j.value || []).map((c) => c.displayName));
+    for (const k of TIER_KEYS) {
+      const c = MS_CATS[k];
+      if (!have.has(c.name)) await graph('/me/outlook/masterCategories', { method: 'POST', body: JSON.stringify({ displayName: c.name, color: c.color }) });
+    }
+    L.msCatsOk = true; saveLocal();
+  } catch (e) { if (e.message === 'signin') throw e; /* colours are a nice-to-have: blocks still sync without them */ }
+}
 const msParse = (dt) => Date.parse(String(dt).slice(0, 19) + 'Z');
 async function msFetchWindow(ws, we) {
   const exp = encodeURIComponent(`singleValueExtendedProperties($filter=id eq '${MS_PROP}')`);
-  let url = `/me/calendarView?startDateTime=${new Date(ws).toISOString()}&endDateTime=${new Date(we).toISOString()}&$select=start,end,showAs,isAllDay,isCancelled,subject&$top=200&$expand=${exp}`;
+  let url = `/me/calendarView?startDateTime=${new Date(ws).toISOString()}&endDateTime=${new Date(we).toISOString()}&$select=start,end,showAs,isAllDay,isCancelled,subject,categories&$top=200&$expand=${exp}`;
   const all = [];
   for (let i = 0; url && i < 20; i++) {
     const j = await graph(url, { headers: { Prefer: 'outlook.timezone="UTC"' } });
@@ -912,7 +925,7 @@ async function outlookSync() {
     evs.forEach((e) => {
       const prop = (e.singleValueExtendedProperties || [])[0];
       const s = msParse(e.start.dateTime), en = msParse(e.end.dateTime);
-      if (prop && prop.value) mine.push({ id: e.id, taskId: prop.value, s, e: en, subject: e.subject });
+      if (prop && prop.value) mine.push({ id: e.id, taskId: prop.value, s, e: en, subject: e.subject, showAs: e.showAs, categories: e.categories || [] });
       else if (!e.isCancelled && !e.isAllDay && e.showAs !== 'free' && e.showAs !== 'workingElsewhere') others.push({ s, e: en });
     });
     const open = new Map(live(S.tasks).filter((t) => !t.done).map((t) => [t.id, t]));
@@ -925,9 +938,10 @@ async function outlookSync() {
       const clash = ev.s > tnow && others.some((m) => ev.s < m.e && ev.e > m.s);
       if (!t || !planned.has(t.id) || keep.has(t.id) || clash) { dels.push(ev); return; }
       keep.set(t.id, ev);
-      if (ev.subject !== blockSubject(t)) patches.push({ ev, subject: blockSubject(t) });
+      const cat = MS_CATS[t.tier].name;
+      if (ev.subject !== blockSubject(t) || ev.showAs !== 'free' || ev.categories.length !== 1 || ev.categories[0] !== cat) patches.push({ ev, body: { subject: blockSubject(t), showAs: 'free', categories: [cat] } });
     });
-    const busyAll = others.concat(Array.from(keep.values()).map((k) => ({ s: k.s, e: k.e })));
+    const busyAll = others.concat(Array.from(keep.values()).map((k) => ({ s: k.s, e: k.e })));  // never double-book Fourfold's own blocks
     const creates = [];
     let carry = [];
     slots.forEach((sl, si) => {
@@ -937,7 +951,8 @@ async function outlookSync() {
       carry = r.left;
     });
     for (const ev of dels) await graph('/me/events/' + encodeURIComponent(ev.id), { method: 'DELETE' });
-    for (const p of patches) await graph('/me/events/' + encodeURIComponent(p.ev.id), { method: 'PATCH', body: JSON.stringify({ subject: p.subject }) });
+    await msEnsureCategories();
+    for (const p of patches) await graph('/me/events/' + encodeURIComponent(p.ev.id), { method: 'PATCH', body: JSON.stringify(p.body) });
     const made = [];
     for (const c of creates) {
       const t = c.task;
@@ -945,7 +960,7 @@ async function outlookSync() {
         subject: blockSubject(t),
         body: { contentType: 'text', content: `Focus block planned by Fourfold · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || TIERS[t.tier].short}` },
         start: graphTime(c.start), end: graphTime(c.end),
-        sensitivity: 'private', showAs: 'busy', isReminderOn: false,
+        sensitivity: 'private', showAs: 'free', isReminderOn: false, categories: [MS_CATS[t.tier].name],
         singleValueExtendedProperties: [{ id: MS_PROP, value: t.id }]
       }) });
       made.push({ taskId: t.id, s: c.start.getTime(), e: c.end.getTime() });
@@ -954,7 +969,7 @@ async function outlookSync() {
     S.outlookBlocks = Array.from(keep.values()).map((k) => ({ taskId: k.taskId, s: k.s, e: k.e })).concat(made).sort((a, b) => a.s - b.s);
     Object.assign(S.settings, { calMode: 'smart', calImportedAt: now(), calSource: 'outlook', updatedAt: now() });
     L.outlookState = 'ok'; L.outlookLast = now();
-    L.outlookMsg = (creates.length || dels.length || patches.length) ? `Last sync: ${creates.length} added, ${dels.length} removed, ${patches.length} renamed.` : 'Last sync: no changes needed.';
+    L.outlookMsg = (creates.length || dels.length || patches.length) ? `Last sync: ${creates.length} added, ${dels.length} removed, ${patches.length} updated.` : 'Last sync: no changes needed.';
     saveLocal(); persist(); scheduleSync(); render();
   } catch (e) {
     L.outlookState = e.message === 'signin' ? 'signin' : 'error';
