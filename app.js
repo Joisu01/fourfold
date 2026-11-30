@@ -87,6 +87,7 @@ function normalise(d) {
     log: Array.isArray(d.log) ? d.log : [],
     meetings: Array.isArray(d.meetings) ? d.meetings : [],
     outlookBlocks: Array.isArray(d.outlookBlocks) ? d.outlookBlocks : [],
+    feedBlocks: Array.isArray(d.feedBlocks) ? d.feedBlocks : [],
     settings: Object.assign(b.settings, d.settings || {})
   };
 }
@@ -94,10 +95,10 @@ function readJSON(key) { try { return JSON.parse(localStorage.getItem(key) || 'n
 function writeJSON(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch (e) { return false; } }
 
 let S = normalise(readJSON(DATA_KEY));
-let L = Object.assign({ msClientId: '', msTenant: '', msConnected: false, outlookState: '', outlookMsg: '', outlookLast: 0, apiKey: '', model: DEFAULT_MODEL, gClientId: '', gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, lastSync: 0, syncState: 'off', syncMsg: '' }, readJSON(LOCAL_KEY) || {});
+let L = Object.assign({ ghToken: '', ghGistId: null, ghOwner: '', feedHash: '', feedGeneric: false, feedState: '', feedMsg: '', feedLast: 0, msClientId: '', msTenant: '', msConnected: false, outlookState: '', outlookMsg: '', outlookLast: 0, apiKey: '', model: DEFAULT_MODEL, gClientId: '', gConnected: false, gToken: null, gTokenExp: 0, gFileId: null, lastSync: 0, syncState: 'off', syncMsg: '' }, readJSON(LOCAL_KEY) || {});
 const saveLocal = () => writeJSON(LOCAL_KEY, L);
 function persist() { writeJSON(DATA_KEY, S); }
-function commit() { persist(); scheduleSync(); if (typeof scheduleOutlook === 'function') scheduleOutlook(); render(); }
+function commit() { persist(); scheduleSync(); if (typeof scheduleOutlook === 'function') { scheduleOutlook(); scheduleFeed(); } render(); }
 
 /* transient UI state */
 const ui = { mode: 'single', draftTier: 'auto', draftQ: 'auto', filter: 'all', deletingId: null, toast: null, calRange: 'today', calNote: '', calNoteBad: false, editingId: null, showLink: false, claudeBusy: false };
@@ -776,11 +777,12 @@ function renderCalendar() {
       <div class="row">
         <label class="btn small file-btn">${smart ? 'Refresh calendar file' : 'Import calendar file'}<input type="file" accept=".ics,text/calendar" data-act="cal-file" hidden></label>
         <button type="button" class="btn small" data-act="cal-link-toggle">Use published link</button>
-        ${!smart ? '<button type="button" class="btn small primary" data-act="ms-connect">Connect Outlook (automatic)</button>' : ''}
+        ${!smart ? '<button type="button" class="btn small primary" data-act="ms-connect">Connect Outlook directly (needs IT)</button>' : ''}
         ${smart ? '<button type="button" class="btn small ghost" data-act="cal-disconnect">Disconnect, back to hybrid</button>' : ''}
       </div>
       ${ui.showLink ? `<div class="row"><input type="url" id="calLink" placeholder="webcal://… or https://….ics" aria-label="Published calendar link" style="flex:1 1 220px;width:auto"><button type="button" class="btn small primary" data-act="cal-link-go">Read</button></div>` : ''}
     </div>
+    ${feedCardHTML()}
     ${st === 'stale' ? `<div class="alert-box" role="alert"><strong>Your calendar is out of date${imported ? ' (last read ' + imported + ')' : ''}.</strong>Smart blocks are paused. Fourfold won’t switch back to hybrid on its own. Refresh the calendar file, or disconnect to use hybrid.</div>` : `
     <div class="seg full" role="group" aria-label="Range">
       <button type="button" data-act="cal-range" data-v="today" aria-pressed="${ui.calRange === 'today'}">Today</button>
@@ -907,6 +909,32 @@ function fitDay(day, tasks, busy) {
 const minToDate = (day, min) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, min);
 const graphTime = (d) => ({ dateTime: d.toISOString().slice(0, 19), timeZone: 'UTC' });
 const blockSubject = (t) => `[${TIERS[t.tier].name}] ${t.title}`;
+/* Plans focus blocks for the next 5 workdays. Blocks that already exist stay put unless their task is
+   done/removed/unplanned or a meeting now overlaps them; new blocks go into the free gaps. */
+function planStable(existing, meetings, tnow) {
+  const ws = today0().getTime();
+  const open = new Map(live(S.tasks).filter((t) => !t.done).map((t) => [t.id, t]));
+  const slots = assignTasks(planDays('week'));
+  const planned = new Set(); slots.forEach((sl) => sl.tasks.forEach((t) => planned.add(t.id)));
+  const keep = new Map(), hadToday = new Set(), del = [], past = [];
+  existing.slice().sort((a, b) => a.s - b.s).forEach((ev) => {
+    if (ev.e <= tnow) { if (ev.s >= ws) { hadToday.add(ev.taskId); past.push(ev); } return; }
+    const t = open.get(ev.taskId);
+    const clash = ev.s > tnow && meetings.some((m) => ev.s < m.e && ev.e > m.s);
+    if (!t || !planned.has(t.id) || keep.has(t.id) || clash) { del.push(ev); return; }
+    keep.set(t.id, ev);
+  });
+  const busyAll = meetings.concat(Array.from(keep.values()).map((k) => ({ s: k.s, e: k.e })));
+  const creates = [];
+  let carry = [];
+  slots.forEach((sl, si) => {
+    const todo = carry.concat(sl.tasks.filter((t) => !keep.has(t.id) && !(hadToday.has(t.id) && si === 0)));
+    const r = fitDay(sl.d, todo, busyMinutes(sl.d, busyAll));
+    r.placed.forEach((p) => creates.push({ task: p.task, s: minToDate(sl.d, p.s).getTime(), e: minToDate(sl.d, p.e).getTime() }));
+    carry = r.left;
+  });
+  return { open, keep, del, creates, past };
+}
 let outlookBusy = false, outlookAgain = false, outlookTimer = null;
 function scheduleOutlook(delay = 15000) {
   if (!L.msConnected) return;
@@ -928,28 +956,14 @@ async function outlookSync() {
       if (prop && prop.value) mine.push({ id: e.id, taskId: prop.value, s, e: en, subject: e.subject, showAs: e.showAs, categories: e.categories || [] });
       else if (!e.isCancelled && !e.isAllDay && e.showAs !== 'free' && e.showAs !== 'workingElsewhere') others.push({ s, e: en });
     });
-    const open = new Map(live(S.tasks).filter((t) => !t.done).map((t) => [t.id, t]));
-    const slots = assignTasks(planDays('week'));
-    const planned = new Set(); slots.forEach((sl) => sl.tasks.forEach((t) => planned.add(t.id)));
-    const keep = new Map(), hadToday = new Set(), dels = [], patches = [];
-    mine.sort((a, b) => a.s - b.s).forEach((ev) => {
-      if (ev.e <= tnow) { if (ev.s >= ws) hadToday.add(ev.taskId); return; }      // past blocks stay as a record
-      const t = open.get(ev.taskId);
-      const clash = ev.s > tnow && others.some((m) => ev.s < m.e && ev.e > m.s);
-      if (!t || !planned.has(t.id) || keep.has(t.id) || clash) { dels.push(ev); return; }
-      keep.set(t.id, ev);
+    const plan = planStable(mine, others, tnow);
+    const keep = plan.keep, dels = plan.del, patches = [];
+    keep.forEach((ev, taskId) => {
+      const t = plan.open.get(taskId);
       const cat = MS_CATS[t.tier].name;
       if (ev.subject !== blockSubject(t) || ev.showAs !== 'free' || ev.categories.length !== 1 || ev.categories[0] !== cat) patches.push({ ev, body: { subject: blockSubject(t), showAs: 'free', categories: [cat] } });
     });
-    const busyAll = others.concat(Array.from(keep.values()).map((k) => ({ s: k.s, e: k.e })));  // never double-book Fourfold's own blocks
-    const creates = [];
-    let carry = [];
-    slots.forEach((sl, si) => {
-      const todo = carry.concat(sl.tasks.filter((t) => !keep.has(t.id) && !(hadToday.has(t.id) && si === 0)));
-      const r = fitDay(sl.d, todo, busyMinutes(sl.d, busyAll));
-      r.placed.forEach((p) => creates.push({ task: p.task, start: minToDate(sl.d, p.s), end: minToDate(sl.d, p.e) }));
-      carry = r.left;
-    });
+    const creates = plan.creates.map((c) => ({ task: c.task, start: new Date(c.s), end: new Date(c.e) }));
     for (const ev of dels) await graph('/me/events/' + encodeURIComponent(ev.id), { method: 'DELETE' });
     await msEnsureCategories();
     for (const p of patches) await graph('/me/events/' + encodeURIComponent(p.ev.id), { method: 'PATCH', body: JSON.stringify(p.body) });
@@ -986,6 +1000,99 @@ function updateOutlookStatus() {
     L.outlookState === 'error' ? 'Problem: ' + L.outlookMsg :
     msNeedsSignIn() ? 'Connected, but Microsoft needs you to sign in again (about once a day).' :
     'Connected. ' + (L.outlookLast ? 'Synced ' + ago(L.outlookLast) + '. ' : '') + (L.outlookMsg || '');
+}
+
+/* ---------- Outlook feed: four private calendar links (no IT access needed) ---------- */
+/* Fourfold writes one .ics file per colour to a secret (unlisted) GitHub gist. Outlook subscribes to the
+   links ("Subscribe from web") and refreshes them itself. The GitHub token stays on this device. */
+const FEED_FILES = { red: 'fourfold-red.ics', blue: 'fourfold-blue.ics', green: 'fourfold-green.ics', gray: 'fourfold-grey.ics' };
+const feedUrl = (k) => `https://gist.githubusercontent.com/${L.ghOwner}/${L.ghGistId}/raw/${FEED_FILES[k]}`;
+async function gh(path, opts = {}) {
+  const r = await fetch('https://api.github.com' + path, Object.assign({}, opts, {
+    headers: Object.assign({ Authorization: 'Bearer ' + L.ghToken, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, opts.headers || {})
+  }));
+  if (r.status === 401) throw new Error('GitHub rejected the token. Create a new one with only the “gist” box ticked.');
+  if (r.status === 404 && path.startsWith('/gists/')) { L.ghGistId = null; L.feedHash = ''; saveLocal(); throw new Error('The feed was removed on GitHub. Tap “Publish now” to create a new one, then add the new links in Outlook.'); }
+  if (r.status === 403 || r.status === 422) { const j = await r.json().catch(() => ({})); throw new Error('GitHub refused: ' + (j.message || r.status) + '. Check the token has the “gist” permission.'); }
+  if (!r.ok) throw new Error('GitHub error ' + r.status);
+  return r.status === 204 ? null : r.json();
+}
+const utcStamp = (ms) => { const d = new Date(ms); return d.getUTCFullYear() + pad(d.getUTCMonth() + 1) + pad(d.getUTCDate()) + 'T' + pad(d.getUTCHours()) + pad(d.getUTCMinutes()) + '00Z'; };
+function buildFeedICS(tier, blocks) {
+  const T = TIERS[tier];
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Fourfold//Feed//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'X-WR-CALNAME:Fourfold ' + T.name, 'X-PUBLISHED-TTL:PT1H', 'REFRESH-INTERVAL;VALUE=DURATION:PT1H'];
+  const stampNow = utcStamp(now());
+  blocks.forEach((b) => {
+    const t = getTask(b.taskId);
+    if (!t || t.tier !== tier) return;
+    const title = L.feedGeneric ? `Focus block (${T.name})` : t.title;
+    lines.push('BEGIN:VEVENT', `UID:fourfold-${t.id}@fourfold.app`, 'DTSTAMP:' + stampNow, 'DTSTART:' + utcStamp(b.s), 'DTEND:' + utcStamp(b.e),
+      'SUMMARY:' + icsEsc(title), 'DESCRIPTION:' + icsEsc(`Fourfold · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}`),
+      'CLASS:PRIVATE', 'TRANSP:TRANSPARENT', 'X-MICROSOFT-CDO-BUSYSTATUS:FREE', 'END:VEVENT');
+  });
+  lines.push('END:VCALENDAR');
+  return lines.map(foldLine).join('\r\n') + '\r\n';
+}
+let feedBusy = false, feedAgain = false, feedTimer = null;
+function scheduleFeed(delay = 20000) { if (!L.ghToken) return; clearTimeout(feedTimer); feedTimer = setTimeout(feedPublish, delay); }
+async function feedPublish(force) {
+  if (!L.ghToken) return;
+  if (feedBusy) { feedAgain = true; return; }
+  feedBusy = true; L.feedState = 'syncing'; renderCalendar();
+  try {
+    const tnow = now();
+    const meetings = calStatus() === 'connected' ? S.meetings : [];
+    const plan = planStable(S.feedBlocks || [], meetings, tnow);
+    const blocks = plan.past.concat(Array.from(plan.keep.values()), plan.creates.map((c) => ({ taskId: c.task.id, s: c.s, e: c.e })))
+      .map((b) => ({ taskId: b.taskId, s: b.s, e: b.e })).sort((a, b) => a.s - b.s);
+    const files = {};
+    TIER_KEYS.forEach((k) => { files[FEED_FILES[k]] = { content: buildFeedICS(k, blocks) }; });
+    const hash = JSON.stringify(Object.values(files).map((f) => f.content.replace(/DTSTAMP:\S+/g, '')));
+    if (!L.ghGistId) {
+      const j = await gh('/gists', { method: 'POST', body: JSON.stringify({ description: 'Fourfold calendar feed (private link, do not share)', public: false, files }) });
+      L.ghGistId = j.id; L.ghOwner = j.owner && j.owner.login; L.feedHash = hash;
+    } else if (force || hash !== L.feedHash) {
+      await gh('/gists/' + L.ghGistId, { method: 'PATCH', body: JSON.stringify({ files }) });
+      L.feedHash = hash;
+    }
+    S.feedBlocks = blocks; persist(); scheduleSync();
+    L.feedState = 'ok'; L.feedLast = now(); L.feedMsg = ''; saveLocal();
+  } catch (e) {
+    L.feedState = 'error'; L.feedMsg = e.message; saveLocal();
+  } finally {
+    feedBusy = false; renderCalendar(); updateFeedStatus();
+    if (feedAgain) { feedAgain = false; scheduleFeed(3000); }
+  }
+}
+async function feedStop() {
+  if (L.ghGistId && L.ghToken) { try { await gh('/gists/' + L.ghGistId, { method: 'DELETE' }); } catch (e) { /* already gone */ } }
+  Object.assign(L, { ghToken: '', ghGistId: null, ghOwner: '', feedHash: '', feedState: '', feedMsg: '', feedLast: 0 }); saveLocal();
+  S.feedBlocks = []; persist(); scheduleSync();
+}
+function feedLinksHTML() {
+  if (!L.ghGistId || !L.ghOwner) return '';
+  return TIER_KEYS.map((k) => `<div class="feed-link"><span class="dot" style="background:${TIERS[k].dot}"></span><code>${esc(feedUrl(k))}</code>
+    <button type="button" class="btn small" data-act="feed-copy" data-v="${k}">Copy</button></div>`).join('');
+}
+function updateFeedStatus() {
+  const el = $('#feedStatus'); if (!el) return;
+  el.textContent = !L.ghToken ? 'Not set up.' : L.feedState === 'error' ? 'Problem: ' + L.feedMsg :
+    L.ghGistId ? 'Publishing. Last update ' + (L.feedLast ? ago(L.feedLast) : 'not yet') + '.' : 'Token saved. Tap “Publish now”.';
+  const box = $('#feedLinks'); if (box) box.innerHTML = feedLinksHTML();
+}
+function feedCardHTML() {
+  if (!L.ghToken) {
+    return `<div class="mode-box"><div class="top-line"><strong>Automatic Outlook feed</strong><span class="muted small">No IT access needed</span></div>
+      <p>Fourfold keeps four private calendar links up to date, one per colour. Add them once in Outlook (Add calendar › Subscribe from web) and Outlook refreshes them by itself, as free blocks only you can see.</p>
+      <div class="row"><button type="button" class="btn small primary" data-act="feed-setup">Set up the feed</button></div></div>`;
+  }
+  const st = L.feedState === 'error' ? `<p class="note-bad">${esc(L.feedMsg)}</p>` :
+    `<p class="note-ok">${L.feedState === 'syncing' ? 'Publishing…' : 'Feed updated ' + (L.feedLast ? ago(L.feedLast) : '') + '. Outlook picks up changes within a few hours.'}</p>`;
+  return `<div class="mode-box"><div class="top-line"><strong>Automatic Outlook feed · on</strong><span class="muted small">${S.meetings.length && calStatus() === 'connected' ? 'Fitted around your meetings' : 'Import your calendar to fit around meetings'}</span></div>
+    <p>Each Do now and Plan task gets a free focus block over the next 5 workdays. In Outlook, subscribe to each link once and give it its colour.</p>
+    ${feedLinksHTML()}
+    <div class="row"><button type="button" class="btn small" data-act="feed-publish">Publish now</button><button type="button" class="btn small ghost" data-act="open-settings">Feed settings</button></div></div>${st}`;
 }
 
 /* ---------- Google Drive sync ---------- */
@@ -1058,6 +1165,7 @@ function mergeData(a, b) {
   out.settings = Object.assign(out.settings, newer.settings);
   out.meetings = newer.meetings;
   out.outlookBlocks = newer.outlookBlocks;
+  out.feedBlocks = (a.feedBlocks || []).length >= (b.feedBlocks || []).length ? a.feedBlocks : b.feedBlocks;
   return out;
 }
 function prune(d) {
@@ -1175,14 +1283,18 @@ function saveEditor() {
 function openSettings() {
   const f = $('#settingsForm');
   f.msClientId.value = L.msClientId || ''; f.msTenant.value = L.msTenant || '';
+  f.ghToken.value = L.ghToken || ''; f.feedGeneric.checked = !!L.feedGeneric;
   f.gClientId.value = L.gClientId || ''; f.apiKey.value = L.apiKey || ''; f.model.value = L.model || DEFAULT_MODEL;
   f.workStart.value = S.settings.workStart; f.workEnd.value = S.settings.workEnd; f.blockMin.value = S.settings.blockMin; f.hybridStart.value = S.settings.hybridStart;
-  updateDriveStatus(); updateOutlookStatus();
+  updateDriveStatus(); updateOutlookStatus(); updateFeedStatus();
   $('#settingsDlg').showModal();
 }
 function saveSettings() {
   const f = $('#settingsForm');
   L.msClientId = f.msClientId.value.trim(); L.msTenant = f.msTenant.value.trim();
+  const tokenChanged = f.ghToken.value.trim() !== (L.ghToken || '') || f.feedGeneric.checked !== !!L.feedGeneric;
+  L.ghToken = f.ghToken.value.trim(); L.feedGeneric = f.feedGeneric.checked;
+  if (tokenChanged && L.ghToken) setTimeout(() => feedPublish(true), 300);
   L.gClientId = f.gClientId.value.replace(/\s+/g, ''); L.apiKey = f.apiKey.value.trim(); L.model = f.model.value.trim() || DEFAULT_MODEL; saveLocal();
   const st = S.settings;
   const next = { workStart: f.workStart.value || '08:30', workEnd: f.workEnd.value || '17:30', blockMin: Math.min(180, Math.max(15, +f.blockMin.value || 45)), hybridStart: f.hybridStart.value || '08:00' };
@@ -1279,6 +1391,24 @@ document.addEventListener('click', async (ev) => {
       break;
     }
     case 'ms-sync': await outlookSync(); break;
+    case 'feed-setup': openSettings(); setTimeout(() => { const i = $('#settingsForm').ghToken; i.scrollIntoView({ block: 'center' }); i.focus(); }, 50); break;
+    case 'feed-publish': {
+      if ($('#settingsDlg').open) { const f = $('#settingsForm'); L.ghToken = f.ghToken.value.trim(); L.feedGeneric = f.feedGeneric.checked; saveLocal(); }
+      if (!L.ghToken) { showToast('Paste your GitHub token first.'); break; }
+      await feedPublish(true); updateFeedStatus();
+      if (L.feedState === 'ok') showToast('Feed published. Copy the four links into Outlook.');
+      else showToast(L.feedMsg);
+      break;
+    }
+    case 'feed-copy': {
+      const url = feedUrl(v);
+      try { await navigator.clipboard.writeText(url); showToast(`${TIERS[v].name} link copied. In Outlook: Add calendar › Subscribe from web › paste.`); }
+      catch (e) { prompt('Copy this link:', url); }
+      break;
+    }
+    case 'feed-stop':
+      if (confirm('Stop the feed? This deletes the four links on GitHub. Remove the Fourfold calendars from Outlook afterwards.')) { await feedStop(); updateFeedStatus(); renderCalendar(); }
+      break;
     case 'ms-disconnect':
       if (confirm('Disconnect Outlook? Blocks already in your calendar stay there; Fourfold just stops updating them.')) {
         Object.assign(L, { msConnected: false, msAccess: null, msAccessExp: 0, msRefresh: null, msRefreshExp: 0, outlookState: '', outlookMsg: '' }); saveLocal();
@@ -1362,6 +1492,8 @@ renderAddCard();
 tick();
 msHandleRedirect().then((handled) => { if (L.msConnected) outlookSync(); else if (handled) render(); });
 setInterval(() => { if (document.visibilityState === 'visible' && L.msConnected && !msNeedsSignIn()) outlookSync(); }, 15 * 60e3);
+setInterval(() => { if (document.visibilityState === 'visible' && L.ghToken) feedPublish(); }, 15 * 60e3);
+if (L.ghToken) scheduleFeed(3000);
 setInterval(tick, 10 * 60e3);
 setInterval(() => { if (document.visibilityState === 'visible' && L.gConnected && driveToken()) syncNow(); }, 90e3);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tick(); if (L.gConnected && driveToken()) syncNow(); if (L.msConnected && !msNeedsSignIn()) scheduleOutlook(2000); } });

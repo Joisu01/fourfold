@@ -63,7 +63,25 @@ Fourfold uses the narrow `drive.file` permission, so it can only see the one fil
 
 Sync merges task by task, so edits on your phone and laptop combine rather than overwrite each other. Google sign-ins last about an hour. When yours expires, the sync button says **Tap to reconnect Drive**, and one tap fixes it.
 
-## 4. Optional: connect Outlook automatically (work account)
+## 4. Outlook feed (automatic, no IT access needed)
+
+Fourfold keeps **four private calendar links** up to date, one per colour, in a *secret* GitHub gist. A secret gist is unlisted: only people with the link can open it. You subscribe to the links once in Outlook, and Outlook refreshes them by itself. The events are **free**, **private**, and visible only to you.
+
+1. **Create a GitHub token.** On GitHub, go to profile picture › **Settings** › **Developer settings** › **Personal access tokens** › **Tokens (classic)** › **Generate new token (classic)**.
+   - **Note:** Fourfold feed
+   - **Expiration:** 1 year
+   - Tick **only** `gist`
+   - Click **Generate token**, then copy the token (it starts with `ghp_`).
+2. **Publish the feed.** In Fourfold on your computer, open **Settings** › **Outlook feed**, paste the token, and click **Publish now**. Four links appear.
+3. **Subscribe in Outlook.** For each link: **Calendar** › **Add calendar** › **Subscribe from web**. Paste the link, name it (for example *Fourfold Red*), pick the matching colour, and click **Import**.
+
+**Good to know:**
+- Outlook refreshes subscribed calendars on its own schedule, usually every few hours but sometimes up to a day, so a change doesn't show instantly.
+- To fit blocks around your meetings, import your calendar file once a week (see section 7).
+- If your company has rules about work information on outside services, tick **Hide task names**. Outlook then shows "Focus block (Red)" instead of the task name.
+- **Stop feed** in Settings deletes the links on GitHub.
+
+## 5. Optional: connect Outlook directly (needs IT access)
 
 This lets Fourfold read when you're busy and keep **private focus blocks**, shown as free and coloured per Fourfold colour, in your work calendar by itself, with no files to download.
 
@@ -85,11 +103,11 @@ This lets Fourfold read when you're busy and keep **private focus blocks**, show
 - Microsoft asks you to sign in again about once a day. One tap does it.
 - Connecting on one computer is enough. Your phone shows the same blocks through Drive sync.
 
-## 5. Optional: Claude sorting
+## 6. Optional: Claude sorting
 
 Get an API key from console.anthropic.com and paste it into **Settings**. The key stays on that device and is never synced.
 
-## 6. Outlook without connecting (files)
+## 7. Outlook without connecting (files)
 
 - **Sending tasks to Outlook:** tap **Download for Outlook (.ics)** and open the file. Outlook adds the events. Sending a newer file should update those events rather than add copies.
 - **Getting your meetings in (for smart blocks):** export your calendar as a `.ics` file and use **Import calendar file**.

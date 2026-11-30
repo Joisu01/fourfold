@@ -131,7 +131,20 @@
     </fieldset>
 
     <fieldset>
-      <legend>Outlook (work calendar)</legend>
+      <legend>Outlook feed (no IT access needed)</legend>
+      <p class="muted small">Fourfold publishes four private calendar links (one per colour) to a secret GitHub gist and keeps them up to date. You subscribe to them once in Outlook. The token stays on this device; set it up on the device you use most.</p>
+      <label>GitHub token (only the “gist” permission)<input name="ghToken" type="password" autocomplete="off" placeholder="ghp_…"></label>
+      <label style="flex-direction:row;align-items:center;gap:8px;font-weight:500"><input name="feedGeneric" type="checkbox" style="width:18px;height:18px">Hide task names in Outlook (show “Focus block” instead)</label>
+      <div class="row">
+        <button type="button" class="btn primary" data-act="feed-publish">Publish now</button>
+        <button type="button" class="btn ghost" data-act="feed-stop">Stop feed</button>
+      </div>
+      <p id="feedStatus" class="muted small"></p>
+      <div id="feedLinks" style="display:flex;flex-direction:column;gap:6px"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Outlook direct connection (needs IT access)</legend>
       <p class="muted small">Lets Fourfold read when you’re busy and keep private focus blocks in your calendar automatically. The README has the one-time setup. Sign-in stays on this device; connect it on one computer.</p>
       <label>Application (client) ID<input name="msClientId" type="text" autocomplete="off" placeholder="1a2b3c4d-…"></label>
       <label>Directory (tenant) ID<input name="msTenant" type="text" autocomplete="off" placeholder="From the same Overview page"></label>
