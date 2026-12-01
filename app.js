@@ -758,7 +758,7 @@ function upcomingBlocks() {
   // What will be (or is) in the calendar for the next 5 workdays.
   const tnow = now();
   if (L.paOn && (S.paBlocks || []).length) {
-    return { from: 'outlook', rows: S.paBlocks.filter((b) => b.e > tnow && getTask(b.taskId)).map((b) => ({ task: getTask(b.taskId), s: b.s })), nofit: [] };
+    return { from: 'outlook', rows: S.paBlocks.filter((b) => b.e > tnow && getTask(b.taskId) && !getTask(b.taskId).deleted).map((b) => ({ task: getTask(b.taskId), s: b.s })), nofit: [] };
   }
   const ev = buildEvents('week');
   return {
@@ -780,7 +780,7 @@ function renderCalendar() {
   const list = up.rows.slice(0, 15).map((r) => {
     const day = dayLabel(r.s); const head = day !== lastDay ? `<div class="ev-day">${day}</div>` : ''; lastDay = day;
     const d = new Date(r.s);
-    return `${head}<div class="ev"><span class="when">${pad(d.getHours())}:${pad(d.getMinutes())}</span><span class="dot sm" style="background:${TIERS[r.task.tier].dot}"></span><span class="what">${esc(r.task.title)}</span></div>`;
+    return `${head}<div class="ev"><span class="when">${pad(d.getHours())}:${pad(d.getMinutes())}</span><span class="dot sm" style="background:${TIERS[r.task.tier].dot}"></span><span class="what"${r.task.done ? ' style="text-decoration:line-through;color:var(--muted)"' : ''}>${r.task.done ? '✓ ' : ''}${esc(r.task.title)}</span></div>`;
   }).join('');
   const nofit = up.nofit.length ? `<p class="note-bad">${up.nofit.length} ${up.nofit.length === 1 ? 'task doesn’t' : 'tasks don’t'} fit in the next 5 workdays. Move some to Later or shorten the block length in Settings.</p>` : '';
 
@@ -946,23 +946,27 @@ function fitDay(day, tasks, busy) {
 }
 const minToDate = (day, min) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, min);
 const graphTime = (d) => ({ dateTime: d.toISOString().slice(0, 19), timeZone: 'UTC' });
-const blockSubject = (t) => t.title;
+const blockSubject = (t) => blockTitle(t);
 /* Plans focus blocks for the next 5 workdays. Blocks that already exist stay put unless their task is
    done/removed/unplanned or a meeting now overlaps them; new blocks go into the free gaps. */
 function planStable(existing, meetings, tnow) {
   const ws = today0().getTime();
-  const open = new Map(live(S.tasks).filter((t) => !t.done).map((t) => [t.id, t]));
+  const all = new Map(live(S.tasks).map((t) => [t.id, t]));
+  const open = new Map(Array.from(all.values()).filter((t) => !t.done).map((t) => [t.id, t]));
   const slots = assignTasks(planDays('week'));
   const planned = new Set(); slots.forEach((sl) => sl.tasks.forEach((t) => planned.add(t.id)));
-  const keep = new Map(), hadToday = new Set(), del = [], past = [];
+  const keep = new Map(), doneKeep = new Map(), hadToday = new Set(), del = [], past = [];
   existing.slice().sort((a, b) => a.s - b.s).forEach((ev) => {
+    const task = all.get(ev.taskId);
+    if (!task) { if (ev.e > tnow || ev.s >= ws) del.push(ev); return; }          // task removed: block goes too
     if (ev.e <= tnow) { if (ev.s >= ws) { hadToday.add(ev.taskId); past.push(ev); } return; }
+    if (task.done) { if (doneKeep.has(task.id)) del.push(ev); else doneKeep.set(task.id, ev); return; }  // done: stays, struck through
     const t = open.get(ev.taskId);
     const clash = ev.s > tnow && meetings.some((m) => ev.s < m.e && ev.e > m.s);
     if (!t || !planned.has(t.id) || keep.has(t.id) || clash) { del.push(ev); return; }
     keep.set(t.id, ev);
   });
-  const busyAll = meetings.concat(Array.from(keep.values()).map((k) => ({ s: k.s, e: k.e })));
+  const busyAll = meetings.concat(Array.from(keep.values()).concat(Array.from(doneKeep.values())).map((k) => ({ s: k.s, e: k.e })));
   const creates = [];
   let carry = [];
   slots.forEach((sl, si) => {
@@ -971,7 +975,19 @@ function planStable(existing, meetings, tnow) {
     r.placed.forEach((p) => creates.push({ task: p.task, s: minToDate(sl.d, p.s).getTime(), e: minToDate(sl.d, p.e).getTime() }));
     carry = r.left;
   });
-  return { open, keep, del, creates, past };
+  return { all, open, keep, doneKeep, del, creates, past };
+}
+/* Outlook can't format titles, so done blocks use a Unicode strikethrough, which Outlook displays as struck text. */
+const strike = (txt) => Array.from(txt).map((c) => (c === ' ' ? c : c + '\u0336')).join('');
+function blockTitle(t) {
+  const base = L.feedGeneric ? 'Focus block' : t.title;
+  return t.done ? '✓ ' + strike(base) : base;
+}
+function planBlocks(plan) {
+  // every block that should exist from the start of today: earlier today, done, kept and new
+  return plan.past.concat(Array.from(plan.keep.values()), Array.from(plan.doneKeep.values()), plan.creates.map((c) => ({ taskId: c.task.id, s: c.s, e: c.e })))
+    .filter((b) => plan.all.has(b.taskId))
+    .map((b) => ({ taskId: b.taskId, s: b.s, e: b.e })).sort((a, b) => a.s - b.s);
 }
 let outlookBusy = false, outlookAgain = false, outlookTimer = null;
 function scheduleOutlook(delay = 15000) {
@@ -996,8 +1012,10 @@ async function outlookSync() {
     });
     const plan = planStable(mine, others, tnow);
     const keep = plan.keep, dels = plan.del, patches = [];
+    plan.doneKeep.forEach((ev, taskId) => keep.set(taskId, ev));
+    plan.past.forEach((ev) => { if (plan.all.has(ev.taskId) && !keep.has(ev.taskId)) keep.set(ev.taskId, ev); });
     keep.forEach((ev, taskId) => {
-      const t = plan.open.get(taskId);
+      const t = plan.all.get(taskId);
       const cat = MS_CATS[t.tier].name;
       if (ev.subject !== blockSubject(t) || ev.showAs !== 'free' || ev.categories.length !== 1 || ev.categories[0] !== cat) patches.push({ ev, body: { subject: blockSubject(t), showAs: 'free', categories: [cat] } });
     });
@@ -1064,7 +1082,7 @@ function buildFeedICS(tier, blocks) {
   blocks.forEach((b) => {
     const t = getTask(b.taskId);
     if (!t || t.tier !== tier) return;
-    const title = L.feedGeneric ? 'Focus block' : t.title;
+    const title = blockTitle(t);
     lines.push('BEGIN:VEVENT', `UID:fourfold-${t.id}@fourfold.app`, 'DTSTAMP:' + stampNow, 'DTSTART:' + utcStamp(b.s), 'DTEND:' + utcStamp(b.e),
       'SUMMARY:' + icsEsc(title), 'DESCRIPTION:' + icsEsc(`Fourfold · ${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}`),
       'CLASS:PRIVATE', 'TRANSP:TRANSPARENT', 'X-MICROSOFT-CDO-BUSYSTATUS:FREE', 'END:VEVENT');
@@ -1073,7 +1091,7 @@ function buildFeedICS(tier, blocks) {
   return lines.map(foldLine).join('\r\n') + '\r\n';
 }
 let feedBusy = false, feedAgain = false, feedTimer = null;
-function scheduleFeed(delay = 20000) { if (!L.ghToken) return; clearTimeout(feedTimer); feedTimer = setTimeout(feedPublish, delay); }
+function scheduleFeed(delay = 20000) { if (!L.ghToken) return; clearTimeout(feedTimer); feedTimer = setTimeout(() => { feedTimer = null; feedPublish(); }, delay); }
 async function feedPublish(force) {
   if (!L.ghToken) return;
   if (feedBusy) { feedAgain = true; return; }
@@ -1082,8 +1100,7 @@ async function feedPublish(force) {
     const tnow = now();
     const meetings = calStatus() === 'connected' ? S.meetings : [];
     const plan = planStable(S.feedBlocks || [], meetings, tnow);
-    const blocks = plan.past.concat(Array.from(plan.keep.values()), plan.creates.map((c) => ({ taskId: c.task.id, s: c.s, e: c.e })))
-      .map((b) => ({ taskId: b.taskId, s: b.s, e: b.e })).sort((a, b) => a.s - b.s);
+    const blocks = planBlocks(plan);
     const files = {};
     TIER_KEYS.forEach((k) => { files[FEED_FILES[k]] = { content: buildFeedICS(k, blocks) }; });
     const hash = JSON.stringify(Object.values(files).map((f) => f.content.replace(/DTSTAMP:\S+/g, '')));
@@ -1138,7 +1155,7 @@ function feedCardHTML() {
 const PA_FOLDER = 'Fourfold calendar', PA_FILE = 'fourfold-calendar.json', PA_MARK = 'FOURFOLD-BLOCK';
 const paStamp = (ms) => new Date(ms).toISOString().slice(0, 19);
 let paBusy = false, paAgain = false, paTimer = null;
-function schedulePA(delay = 20000) { if (!L.paOn) return; clearTimeout(paTimer); paTimer = setTimeout(paPublish, delay); }
+function schedulePA(delay = 4000) { if (!L.paOn) return; clearTimeout(paTimer); paTimer = setTimeout(() => { paTimer = null; paPublish(); }, delay); }
 async function driveFindName(name, mime, parent) {
   let q = `name='${name}' and trashed=false`;
   if (mime) q += ` and mimeType='${mime}'`;
@@ -1168,17 +1185,16 @@ async function paPublish(force) {
     const tnow = now();
     const meetings = calStatus() === 'connected' ? S.meetings : [];
     const plan = planStable(S.paBlocks || [], meetings, tnow);
-    const blocks = Array.from(plan.keep.values()).map((b) => ({ taskId: b.taskId, s: b.s, e: b.e }))
-      .concat(plan.creates.map((c) => ({ taskId: c.task.id, s: c.s, e: c.e }))).sort((a, b) => a.s - b.s);
+    const blocks = planBlocks(plan);
     const out = blocks.map((b) => {
       const t = getTask(b.taskId); const T = TIERS[t.tier];
       return {
-        subject: L.feedGeneric ? 'Focus block' : t.title,
+        subject: blockTitle(t),
         start: paStamp(b.s), end: paStamp(b.e), category: 'Fourfold ' + T.name,
-        body: `Focus block planned by Fourfold (${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}). ${PA_MARK}`
+        body: `${t.done ? 'Done. ' : ''}Focus block planned by Fourfold (${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}). ${PA_MARK}`
       };
     });
-    const content = JSON.stringify({ note: 'Written by Fourfold for your Power Automate flow. Times are UTC.', blocks: out }, null, 1);
+    const content = JSON.stringify({ note: 'Written by Fourfold for your Power Automate flow. Times are UTC. Includes blocks from the start of today.', blocks: out }, null, 1);
     let id = await paEnsureFile();
     if (!id) {
       const b = 'ff' + Date.now();
@@ -1295,7 +1311,7 @@ function prune(d) {
   return d;
 }
 let syncTimer = null, syncing = false, syncAgain = false;
-function scheduleSync() { if (!L.gConnected) return; clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 2500); }
+function scheduleSync() { if (!L.gConnected) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => { syncTimer = null; syncNow(); }, 2500); }
 async function syncNow() {
   if (!L.gConnected) { renderSyncChip(); return; }
   if (!driveToken()) { L.syncState = 'signin'; saveLocal(); renderSyncChip(); return; }
@@ -1624,6 +1640,13 @@ if (L.paOn) schedulePA(4000);
 setInterval(() => { if (document.visibilityState === 'visible' && L.paOn) paPublish(); }, 15 * 60e3);
 setInterval(tick, 10 * 60e3);
 setInterval(() => { if (document.visibilityState === 'visible' && L.gConnected && driveToken()) syncNow(); }, 90e3);
+function flushNow() {
+  if (L.paOn && paTimer) { clearTimeout(paTimer); paTimer = null; paPublish(); }
+  if (L.ghToken && feedTimer) { clearTimeout(feedTimer); feedTimer = null; feedPublish(); }
+  if (L.gConnected && syncTimer && driveToken()) { clearTimeout(syncTimer); syncTimer = null; syncNow(); }
+}
+window.addEventListener('pagehide', flushNow);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNow(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tick(); if (L.gConnected && driveToken()) syncNow(); if (L.msConnected && !msNeedsSignIn()) scheduleOutlook(2000); } });
 window.addEventListener('storage', (e) => { if (e.key === DATA_KEY) { S = normalise(readJSON(DATA_KEY)); render(); } });
 if (L.gConnected && driveToken()) syncNow();
