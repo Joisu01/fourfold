@@ -1194,17 +1194,21 @@ async function paPublish(force) {
         body: `${t.done ? 'Done. ' : ''}Focus block planned by Fourfold (${QUADS.find((q) => q.id === t.q).name} · ${t.tag || T.short}). ${PA_MARK}`
       };
     });
-    const content = JSON.stringify({ note: 'Written by Fourfold for your Power Automate flow. Times are UTC. Includes blocks from the start of today.', blocks: out }, null, 1);
+    const blocksJson = JSON.stringify(out);
+    const changed = force || blocksJson !== L.paHash;
+    // "updated" only moves when the blocks change, so the flow can skip runs where nothing changed.
+    const updated = changed ? new Date().toISOString().slice(0, 19) : (L.paUpdated || new Date().toISOString().slice(0, 19));
+    const content = JSON.stringify({ note: 'Written by Fourfold for your Power Automate flow. Times are UTC. Includes blocks from the start of today.', updated, blocks: out }, null, 1);
     let id = await paEnsureFile();
     if (!id) {
       const b = 'ff' + Date.now();
       const body = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: PA_FILE, mimeType: 'application/json', parents: [L.paFolderId] })}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${content}\r\n--${b}--`;
       const r = await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body });
-      L.paFileId = (await r.json()).id; L.paHash = content;
-    } else if (force || content !== L.paHash) {
+      L.paFileId = (await r.json()).id; L.paHash = blocksJson; L.paUpdated = updated;
+    } else if (changed) {
       try { await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: content }); }
       catch (e) { if (e.status === 404) { L.paFileId = null; L.paFolderId = null; saveLocal(); throw new Error('The Fourfold calendar file was removed from Drive. Tap “Update now” to recreate it.'); } throw e; }
-      L.paHash = content;
+      L.paHash = blocksJson; L.paUpdated = updated;
     }
     S.paBlocks = blocks; persist(); scheduleSync();
     L.paState = 'ok'; L.paLast = now(); L.paMsg = `${out.length} upcoming ${out.length === 1 ? 'block' : 'blocks'} in the file.`; saveLocal();
